@@ -627,6 +627,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                         pendingScanStart = false
                         when (pendingCaptureStep) {
                             Step.LASER_ONLY -> performScanStart(laserOnly = true)
+                            Step.SPLAT -> startSplatCapture()
                             else -> performScanStart(laserOnly = false)
                         }
                     }
@@ -2141,10 +2142,24 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
             if (cur.paused) {
                 cur.onStillFailed()
             } else {
+                // Re-attach still stream & auto-capture hook in case Activity paused/resumed mid-session.
+                info?.let { inf ->
+                    val sizes = selectedSplatStillSizes(inf)
+                    if (sizes.isNotEmpty()) camera.setStills(sizes)
+                }
+                attachSplatAutoCaptureHook()
                 // Trigger an immediate capture on resume when ready.
                 camera.captureStill()
             }
             renderWizard()
+            return
+        }
+        // Auto-start SuperVINS VIO so Splat photos get metric motion-triggered capture & VIO-seeded SfM.
+        if (vio != null && vio?.warmupDone != true) {
+            pendingCaptureStep = Step.SPLAT
+            pendingScanStart = true
+            if (vio?.tracking != true) toggleVioTracking() else startWarmup()
+            status("Warm up SuperVINS first: hold still, then move gently")
             return
         }
         startSplatCapture()
@@ -2211,13 +2226,17 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         camera.setStills(stillSizes)
         setFusionPreviewVisible(true, reset = true)
 
+        attachSplatAutoCaptureHook()
+        renderWizard()
+    }
+
+    private fun attachSplatAutoCaptureHook() {
         processor.splatAutoCaptureHook = { pose ->
             val s = splatSession
             if (s != null && s.shouldAutoCapture(android.os.SystemClock.elapsedRealtime(), pose)) {
                 camera.captureStill()
             }
         }
-        renderWizard()
     }
 
     private fun snapSplatPhoto() {

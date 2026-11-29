@@ -33,13 +33,14 @@ for the phone together with their own upstream profile systems: CuraEngine **5.1
   modes, focus-range auto-pause/auto-resume, a capture resolution selector, and manual Samsung
   Camera2 exposure controls. Camera-IMU calibration profiles are imported from the standalone
   [imucalib](https://github.com/tomppi/imucalib) companion app.
-- **On-device 3D Gaussian Splatting & Splat/PLY files.** Capture posed frames in EasyScan,
-  optionally mask objects on-device with **U2Net** on the Snapdragon NPU, reconstruct dense metric
-  surface clouds with **Parallax SfM/MVS**, and train 3D Gaussian splats directly on the phone GPU
-  with **Cross3DGS** (Vulkan). **More → Experimental → Splat/PLY files** lists all trained splats,
-  laser clouds, and imported `.ply`/`.sog`/`.spz` files, opens all of them in the offline **Aholo**
-  WebGL2 viewer, and includes **Convert to mesh (STL)** to turn splats or point clouds into flat
-  Z-up STL meshes ready for the build plate.
+- **On-device 3D Gaussian Splatting & Splat/PLY files.** Capture **SuperVINS VIO**-posed frames
+  in EasyScan (auto-starting VIO for metric motion-triggered capture and VIO-seeded SfM, with
+  visual-only fallback), optionally mask objects on-device with **U2Net** on the Snapdragon NPU,
+  reconstruct dense metric surface clouds with **Parallax SfM/MVS**, and train 3D Gaussian splats
+  directly on the phone GPU with **Cross3DGS** (Vulkan). **More → Experimental → Splat/PLY files**
+  lists all trained splats, laser clouds, and imported `.ply`/`.sog`/`.spz` files, opens all of
+  them in the offline **Aholo** WebGL2 viewer, and includes **Convert to mesh (STL)** to turn
+  splats or point clouds into flat Z-up STL meshes ready for the build plate.
 - **Plate, viewer and preview.** Several models on the plate, packed by the app's own arranger
   (Auto arrange or Manual) or one at a time with a clearance check; move, rotate, scale, centre,
   lay flat and drop to bed the selected part; build-volume
