@@ -27,6 +27,7 @@ class OverlayView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet? =
 
     var source: TripleBuffer<FrameResult>? = null
     @Volatile var vio: VioRunner? = null
+    @Volatile var tagTracker: TagTracker? = null
     @Volatile var hideMinimap: Boolean = false
     var sensorOrientation = 90
 
@@ -101,6 +102,11 @@ class OverlayView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet? =
             paint.strokeWidth = base
         }
         canvas.restore()
+
+        val ts = tagTracker?.takeIf { it.enabled }?.latest
+        if (ts != null && ts.tags.isNotEmpty()) {
+            drawTrackedTags(canvas, ts)
+        }
 
         val vs = vio
         if (vs != null) {
@@ -372,6 +378,52 @@ class OverlayView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet? =
             }
         }
         return true
+    }
+
+    private val tagStrokeLocked = stroke(Color.rgb(34, 229, 139), 2.2f)
+    private val tagStrokeSeed = stroke(Color.rgb(56, 189, 248), 2.0f)
+    private val tagStrokeRaw = stroke(Color.rgb(245, 158, 11), 1.8f)
+    private val tagCenterPaint = stroke(Color.WHITE, 1.8f, round = true)
+    private val tagLabelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.WHITE
+        textSize = 11f * dp
+        isFakeBoldText = true
+        setShadowLayer(2f * dp, 0f, 0f, Color.BLACK)
+    }
+    private val tagPtsBuf = FloatArray(10) // 4 corners + center mapped to screen coords
+
+    private fun drawTrackedTags(canvas: Canvas, ts: TagTracker.Snapshot) {
+        val crossR = 5.5f * dp
+        for (tag in ts.tags) {
+            if (tag.corners.size < 8) continue
+            for (i in 0 until 8) tagPtsBuf[i] = tag.corners[i]
+            tagPtsBuf[8] = tag.centerX
+            tagPtsBuf[9] = tag.centerY
+            m.mapPoints(tagPtsBuf)
+
+            val boxPaint = when (tag.mapState) {
+                2 -> tagStrokeLocked
+                1 -> tagStrokeSeed
+                else -> tagStrokeRaw
+            }
+            // Quad outline in screen space (clean constant stroke width)
+            for (i in 0 until 4) {
+                val j = (i + 1) and 3
+                canvas.drawLine(
+                    tagPtsBuf[i * 2], tagPtsBuf[i * 2 + 1],
+                    tagPtsBuf[j * 2], tagPtsBuf[j * 2 + 1],
+                    boxPaint,
+                )
+            }
+            // Exact projective center crosshair "+"
+            val sx = tagPtsBuf[8]
+            val sy = tagPtsBuf[9]
+            canvas.drawLine(sx - crossR, sy, sx + crossR, sy, tagCenterPaint)
+            canvas.drawLine(sx, sy - crossR, sx, sy + crossR, tagCenterPaint)
+
+            // Upright ID badge above/beside center
+            canvas.drawText("#${tag.id}", sx + 7f * dp, sy - 6f * dp, tagLabelPaint)
+        }
     }
 
     private fun spacing(e: MotionEvent): Float {

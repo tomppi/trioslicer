@@ -43,6 +43,10 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
     /** Optional live 3D Fusion coverage preview callback: `(capturedWorldLaser, liveWorldLaser, pose, isKeyframe)`. */
     @Volatile var fusionPreviewListener: ((FloatArray?, FloatArray?, RigidPose?, Boolean) -> Unit)? = null
     @Volatile var vio: VioRunner? = null
+    /** Optional sub-pixel ArUco (DICT_4X4_50) 3D tag constellation tracker. */
+    @Volatile var tagTracker: TagTracker? = null
+    /** When true, recording / Splat / Fusion preview prefer the 3D tag constellation pose over VIO. */
+    @Volatile var preferTagPose: Boolean = false
     /** When true the engine takes its camera pose from the VIO instead of the board. */
     @Volatile var useVioPose = false
     /**
@@ -237,6 +241,23 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
                     laserColor,
                 )
             }
+            var tagSnap: TagTracker.Snapshot? = null
+            val tt = tagTracker
+            if (tt != null && tt.enabled) {
+                refreshArDist()
+                val fx = out[FrameResult.H.FX].toDouble()
+                val fy = out[FrameResult.H.FY].toDouble()
+                val cx = out[FrameResult.H.CX].toDouble()
+                val cy = out[FrameResult.H.CY].toDouble()
+                tagSnap = tt.processFrame(
+                    p[0].buffer, p[0].rowStride, img.width, img.height,
+                    fx, fy, cx, cy, arDist,
+                )
+                if (tt.maskLaser && tagSnap != null && tagSnap.tags.isNotEmpty()) {
+                    TagTracker.maskLaserInPlace(out, tagSnap.tags)
+                }
+            }
+            val activePose16: DoubleArray? = if (preferTagPose) tagSnap?.pose16 else frameVioPose
             updateAnchor(out, frameVioPose, img.width, img.height)
             vio?.let { v ->
                 val state = out[FrameResult.H.LASER_STATE].toInt()
@@ -294,7 +315,7 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
             val rec = trackerRecorder
             if (rec != null && recordingActive) {
                 if (!rangeGateEnabled || rangeEval.allowCapture) {
-                    val status = rec.capture(img, out, out.procMs, frameVioPose)
+                    val status = rec.capture(img, out, out.procMs, activePose16)
                     recordedThisFrame = status == TrackerRecorder.CaptureStatus.LASER_ONLY ||
                         status == TrackerRecorder.CaptureStatus.KEYFRAME
                     keyframeThisFrame = status == TrackerRecorder.CaptureStatus.KEYFRAME
@@ -302,10 +323,10 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
                     rangeSkippedFrames++
                 }
             }
-            if (frameVioPose != null) {
-                lastVioPose16 = frameVioPose.copyOf()
+            if (activePose16 != null) {
+                lastVioPose16 = activePose16.copyOf()
             }
-            val vioRigid = frameVioPose?.let { RigidPose.fromRowMajor16(it, 1.0) }
+            val vioRigid = activePose16?.let { RigidPose.fromRowMajor16(it, 1.0) }
             val splatHook = splatAutoCaptureHook
             if (splatHook != null) {
                 try {

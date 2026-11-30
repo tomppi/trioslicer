@@ -82,6 +82,11 @@ class SettingsActivity : AppCompatActivity() {
                 startActivity(android.content.Intent(requireContext(), TrackingSelfTestActivity::class.java))
                 true
             }
+            findPreference<androidx.preference.Preference>("print_tag_sheet")?.setOnPreferenceClickListener {
+                val sizeMm = AppSettings.load(requireContext()).tagSizeMm
+                TagSheetExporter.saveAndShareA4Pdf(requireContext(), sizeMm)
+                true
+            }
             val mgr = requireContext().getSystemService(CameraManager::class.java)
             val fps = AppSettings.load(requireContext()).targetFps
             val cams = CameraInfo.backCameraIds(mgr).map { CameraInfo.query(mgr, it, fps, 0) }

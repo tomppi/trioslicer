@@ -41,6 +41,10 @@ data class AppSettings(
     /** Pause laser & keyframe recording automatically outside calibrated focus ± [captureToleranceCm]. */
     val captureRangeEnabled: Boolean,
     val captureToleranceCm: Int,
+    /** Sub-pixel ArUco (DICT_4X4_50) 3D tag constellation tracker settings. */
+    val tagTrackerEnabled: Boolean = false,
+    val tagSizeMm: Double = TagSheetPdf.DEFAULT_TAG_SIZE_MM,
+    val tagMaskLaser: Boolean = true,
 ) {
     data class Board(val squaresX: Int, val squaresY: Int, val squareMm: Double, val markerMm: Double, val dict: Int) {
         /** Identifies the board, so changing any number un-confirms it. */
@@ -191,6 +195,9 @@ data class AppSettings(
                 boardConfirmed = p.getString("board_confirmed", null),
                 captureRangeEnabled = p.getBoolean("capture_range_enabled", true),
                 captureToleranceCm = p.getInt("capture_tolerance_cm", 12).coerceIn(4, 40),
+                tagTrackerEnabled = p.getBoolean("tag_tracker_enabled", false),
+                tagSizeMm = dbl("tag_size_mm", TagSheetPdf.DEFAULT_TAG_SIZE_MM).coerceIn(4.0, 200.0),
+                tagMaskLaser = p.getBoolean("tag_mask_laser", true),
             )
         }
 
@@ -201,6 +208,12 @@ data class AppSettings(
             PreferenceManager.getDefaultSharedPreferences(ctx).edit()
                 .putBoolean("capture_range_enabled", enabled)
                 .putInt("capture_tolerance_cm", toleranceCm.coerceIn(4, 40))
+                .apply()
+        }
+
+        fun saveTagTrackerEnabled(ctx: Context, enabled: Boolean) {
+            PreferenceManager.getDefaultSharedPreferences(ctx).edit()
+                .putBoolean("tag_tracker_enabled", enabled)
                 .apply()
         }
 

@@ -48,6 +48,21 @@ internal object NativeLib {
     ): Boolean
     @JvmStatic external fun nativeVioGetState(handle: Long, pos: DoubleArray, vel: DoubleArray, bg: DoubleArray, ba: DoubleArray, quat: DoubleArray): Boolean
 
+    // Sub-pixel ArUco (DICT_4X4_50) 3D tag constellation tracker (in libsupervins_jni.so).
+    @JvmStatic external fun nativeTagCreate(tagSizeMm: Double): Long
+    @JvmStatic external fun nativeTagDestroy(handle: Long)
+    @JvmStatic external fun nativeTagReset(handle: Long)
+    @JvmStatic external fun nativeTagSetSize(handle: Long, tagSizeMm: Double)
+    @JvmStatic external fun nativeTagProcessFrame(
+        handle: Long,
+        y: ByteBuffer, yStride: Int, width: Int, height: Int,
+        fx: Double, fy: Double, cx: Double, cy: Double,
+        dist5: DoubleArray?,
+        outPose16: DoubleArray,
+        outDetections: FloatArray,
+        outStats: DoubleArray,
+    ): Int
+
     @JvmStatic external fun nativeCreate(filesDir: String): Long
     @JvmStatic external fun nativeDestroy(handle: Long)
     @JvmStatic external fun nativeConfigure(handle: Long, json: String)

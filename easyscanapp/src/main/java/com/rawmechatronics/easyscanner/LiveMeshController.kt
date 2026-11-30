@@ -28,6 +28,7 @@ class LiveMeshController(
 ) {
     enum class PoseMode(val label: String) {
         VIO("VIO"),
+        TAGS("Tags"),
         BOARD("Board"),
     }
 
@@ -122,6 +123,8 @@ class LiveMeshController(
     @Volatile var vioSpeedProvider: (() -> Double)? = null
     /** Latest packed SuperPoint features from the VIO front-end. */
     @Volatile var featureProvider: (() -> FloatArray?)? = null
+    /** Latest 4x4 row-major 3D tag constellation pose (world->camera, metres). */
+    @Volatile var tagPoseProvider: (() -> DoubleArray?)? = null
     private var lastGoodPoseCentre: DoubleArray? = null
 
     fun start(mode: PoseMode) {
@@ -311,9 +314,11 @@ class LiveMeshController(
 
         val mode = poseMode
         val boardPose = extractBoardPose(r)
-        val rawPose = if (mode == PoseMode.VIO) {
-            vioPose?.let { RigidPose.fromRowMajor16(it, 1.0) }
-        } else boardPose
+        val rawPose = when (mode) {
+            PoseMode.VIO -> vioPose?.let { RigidPose.fromRowMajor16(it, 1.0) }
+            PoseMode.TAGS -> tagPoseProvider?.invoke()?.let { RigidPose.fromRowMajor16(it, 1.0) }
+            PoseMode.BOARD -> boardPose
+        }
         val liveCam = extractCamera(r, img.width, img.height)
 
         if (depthSource == DepthSource.MVS && mvsHandle != 0L && mvsTsdfHandle != 0L) {
@@ -329,8 +334,11 @@ class LiveMeshController(
                 }
                 if (rawPose == null) {
                     throttledStatus(
-                        if (mode == PoseMode.VIO) "Live mesh: waiting for VIO init (track VIO & move gently)…"
-                        else "Live mesh: point at calibration board for Board pose…"
+                        when (mode) {
+                            PoseMode.VIO -> "Live mesh: waiting for VIO init (track VIO & move gently)…"
+                            PoseMode.TAGS -> "Live mesh: point at 12 mm tracking tags for Tags pose…"
+                            PoseMode.BOARD -> "Live mesh: point at calibration board for Board pose…"
+                        }
                     )
                     return
                 }
@@ -465,8 +473,11 @@ class LiveMeshController(
         }
         if (rawPose == null) {
             throttledStatus(
-                if (mode == PoseMode.VIO) "MVS · waiting for VIO init (hold still, then move gently)…"
-                else "MVS · point at calibration board for Board pose…"
+                when (mode) {
+                    PoseMode.VIO -> "MVS · waiting for VIO init (hold still, then move gently)…"
+                    PoseMode.TAGS -> "MVS · point at 12 mm tracking tags…"
+                    PoseMode.BOARD -> "MVS · point at calibration board for Board pose…"
+                }
             )
             return
         }

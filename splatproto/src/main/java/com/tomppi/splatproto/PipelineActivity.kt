@@ -326,6 +326,11 @@ class PipelineActivity : ComponentActivity() {
         // keep the screen on while the pipeline is visible.
         window.addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         settings = PipelineSettings.load(this)
+        val incomingMarkerMm = intent?.getIntExtra(EXTRA_MARKER_SIZE_MM, 0) ?: 0
+        if (incomingMarkerMm > 0) {
+            Settings.setMarkerSizeMm(this, incomingMarkerMm)
+            settings = settings.copy(sfmMarkerMm = incomingMarkerMm.toFloat())
+        }
         // This module is a library, so the host app owns the version string: report it in scan.json.
         BuildConfigCompat.versionName = runCatching {
             packageManager.getPackageInfo(packageName, 0).versionName
@@ -2490,6 +2495,7 @@ class PipelineActivity : ComponentActivity() {
     companion object {
         const val EXTRA_EASYSCAN_SESSION = "com.tomppi.splatproto.EASYSCAN_SESSION"
         const val EXTRA_SPLAT_ONLY = "com.tomppi.splatproto.SPLAT_ONLY"
+        const val EXTRA_MARKER_SIZE_MM = "com.tomppi.splatproto.MARKER_SIZE_MM"
         const val EXTRA_IMPORT_STL_PATH = "com.tomppi.enderslicer.IMPORT_STL_PATH"
         private const val MAX_FRAMES = 150
         private const val CAPTURE_INTERVAL_MS = 700L

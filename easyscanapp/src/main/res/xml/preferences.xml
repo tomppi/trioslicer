@@ -133,6 +133,28 @@
             app:useSimpleSummaryProvider="true" />
     </PreferenceCategory>
 
+    <PreferenceCategory android:title="12 mm Tracking Tags (ArUco DICT_4X4_50)">
+        <SwitchPreferenceCompat
+            android:key="tag_tracker_enabled"
+            android:title="Track 12 mm ArUco tags"
+            android:summary="Solve 6-DoF pose from printed DICT_4X4_50 stickers (turntable &amp; featureless parts)"
+            android:defaultValue="false" />
+        <EditTextPreference
+            android:key="tag_size_mm"
+            android:title="Tag black-square size (mm)"
+            android:defaultValue="12.0"
+            app:useSimpleSummaryProvider="true" />
+        <SwitchPreferenceCompat
+            android:key="tag_mask_laser"
+            android:title="Mask stickers from laser stripe"
+            android:summary="Ignore laser hits landing on detected tracking stickers"
+            android:defaultValue="true" />
+        <Preference
+            android:key="print_tag_sheet"
+            android:title="Print 12 mm Tag Sheet (A4 PDF)"
+            android:summary="Save 120 exact-scale 12 mm stickers (IDs 0–49) to Download/EasyScanner/ and share/print" />
+    </PreferenceCategory>
+
     <PreferenceCategory android:title="Laser">
         <SwitchPreferenceCompat
             android:key="laser_enabled"
