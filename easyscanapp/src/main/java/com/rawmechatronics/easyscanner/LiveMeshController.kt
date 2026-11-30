@@ -28,6 +28,7 @@ class LiveMeshController(
 ) {
     enum class PoseMode(val label: String) {
         VIO("VIO"),
+        VIO_TAGS("VIO+Tags"),
         TAGS("Tags"),
         BOARD("Board"),
     }
@@ -316,6 +317,7 @@ class LiveMeshController(
         val boardPose = extractBoardPose(r)
         val rawPose = when (mode) {
             PoseMode.VIO -> vioPose?.let { RigidPose.fromRowMajor16(it, 1.0) }
+            PoseMode.VIO_TAGS -> (tagPoseProvider?.invoke() ?: vioPose)?.let { RigidPose.fromRowMajor16(it, 1.0) }
             PoseMode.TAGS -> tagPoseProvider?.invoke()?.let { RigidPose.fromRowMajor16(it, 1.0) }
             PoseMode.BOARD -> boardPose
         }
@@ -336,6 +338,7 @@ class LiveMeshController(
                     throttledStatus(
                         when (mode) {
                             PoseMode.VIO -> "Live mesh: waiting for VIO init (track VIO & move gently)…"
+                            PoseMode.VIO_TAGS -> "Live mesh: waiting for VIO + 12 mm tags (move gently)…"
                             PoseMode.TAGS -> "Live mesh: point at 12 mm tracking tags for Tags pose…"
                             PoseMode.BOARD -> "Live mesh: point at calibration board for Board pose…"
                         }
@@ -475,6 +478,7 @@ class LiveMeshController(
             throttledStatus(
                 when (mode) {
                     PoseMode.VIO -> "MVS · waiting for VIO init (hold still, then move gently)…"
+                    PoseMode.VIO_TAGS -> "MVS · waiting for VIO + 12 mm tags (hold still, then move gently)…"
                     PoseMode.TAGS -> "MVS · point at 12 mm tracking tags…"
                     PoseMode.BOARD -> "MVS · point at calibration board for Board pose…"
                 }

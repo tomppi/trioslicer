@@ -131,4 +131,31 @@ class TagTrackerTest {
         assertEquals(1, rawCount)
         assertEquals(1, camCount)
     }
+
+    @Test
+    fun hybridModeEnumAndSnapshotSourceHelpers() {
+        assertEquals(TagTracker.Mode.OFF, TagTracker.Mode.fromPref(null))
+        assertEquals(TagTracker.Mode.VIO_PLUS_TAGS, TagTracker.Mode.fromPref("vio_tags"))
+        assertEquals(TagTracker.Mode.TAGS_ONLY, TagTracker.Mode.fromPref("tags_only"))
+
+        val locked = TagTracker.Snapshot(
+            pose16 = DoubleArray(16),
+            tags = emptyList(),
+            visibleTags = 4,
+            visibleMappedTags = 4,
+            totalMappedTags = 8,
+            reprojRmsPx = 0.32,
+            detectMs = 2.1,
+            frameW = 960,
+            frameH = 720,
+            poseSource = TagTracker.POSE_SRC_HYBRID_LOCKED,
+        )
+        assertTrue(locked.poseValid)
+        assertTrue(locked.isHybridLocked)
+        assertFalse(locked.isHybridBridging)
+
+        val bridge = locked.copy(poseSource = TagTracker.POSE_SRC_HYBRID_BRIDGE)
+        assertTrue(bridge.isHybridBridging)
+        assertFalse(bridge.isHybridLocked)
+    }
 }

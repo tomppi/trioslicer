@@ -252,12 +252,17 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
                 tagSnap = tt.processFrame(
                     p[0].buffer, p[0].rowStride, img.width, img.height,
                     fx, fy, cx, cy, arDist,
+                    vioPose16 = frameVioPose,
                 )
                 if (tt.maskLaser && tagSnap != null && tagSnap.tags.isNotEmpty()) {
                     TagTracker.maskLaserInPlace(out, tagSnap.tags)
                 }
             }
-            val activePose16: DoubleArray? = if (preferTagPose) tagSnap?.pose16 else frameVioPose
+            val activePose16: DoubleArray? = when (tt?.mode) {
+                TagTracker.Mode.VIO_PLUS_TAGS -> tagSnap?.pose16 ?: frameVioPose
+                TagTracker.Mode.TAGS_ONLY -> tagSnap?.pose16
+                else -> if (preferTagPose) tagSnap?.pose16 else frameVioPose
+            }
             updateAnchor(out, frameVioPose, img.width, img.height)
             vio?.let { v ->
                 val state = out[FrameResult.H.LASER_STATE].toInt()

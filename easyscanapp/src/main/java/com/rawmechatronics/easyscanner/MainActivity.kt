@@ -167,14 +167,16 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         b.overlay.source = processor.results
         val initSt = settings ?: AppSettings.load(this)
         tagTracker = TagTracker(initSt.tagSizeMm).apply {
-            enabled = initSt.tagTrackerEnabled
+            mode = initSt.tagMode
             maskLaser = initSt.tagMaskLaser
         }
         processor.tagTracker = tagTracker
-        processor.preferTagPose = initSt.tagTrackerEnabled
+        processor.preferTagPose = initSt.tagMode == TagTracker.Mode.TAGS_ONLY
         b.overlay.tagTracker = tagTracker
-        if (initSt.tagTrackerEnabled) {
-            livePoseMode = LiveMeshController.PoseMode.TAGS
+        livePoseMode = when (initSt.tagMode) {
+            TagTracker.Mode.VIO_PLUS_TAGS -> LiveMeshController.PoseMode.VIO_TAGS
+            TagTracker.Mode.TAGS_ONLY -> LiveMeshController.PoseMode.TAGS
+            TagTracker.Mode.OFF -> LiveMeshController.PoseMode.VIO
         }
         liveMesh = LiveMeshController(
             this,
@@ -728,7 +730,9 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
 
     private fun startLiveMesh() {
         setFusionPreviewVisible(false)
-        if (livePoseMode == LiveMeshController.PoseMode.VIO && vio?.initialized != true) {
+        if ((livePoseMode == LiveMeshController.PoseMode.VIO || livePoseMode == LiveMeshController.PoseMode.VIO_TAGS) &&
+            vio?.initialized != true
+        ) {
             vio?.let { v ->
                 v.tracking = true
                 startWarmup()
@@ -757,18 +761,42 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
 
     private fun toggleLivePoseMode() {
         livePoseMode = when (livePoseMode) {
-            LiveMeshController.PoseMode.VIO -> LiveMeshController.PoseMode.TAGS
+            LiveMeshController.PoseMode.VIO -> LiveMeshController.PoseMode.VIO_TAGS
+            LiveMeshController.PoseMode.VIO_TAGS -> LiveMeshController.PoseMode.TAGS
             LiveMeshController.PoseMode.TAGS -> LiveMeshController.PoseMode.BOARD
             LiveMeshController.PoseMode.BOARD -> LiveMeshController.PoseMode.VIO
         }
-        if (livePoseMode == LiveMeshController.PoseMode.TAGS) {
-            tagTracker.enabled = true
-            processor.preferTagPose = true
-            AppSettings.saveTagTrackerEnabled(this, true)
-        } else if (livePoseMode == LiveMeshController.PoseMode.VIO && liveMesh.active && vio?.initialized != true) {
-            vio?.let { v ->
-                v.tracking = true
-                startWarmup()
+        when (livePoseMode) {
+            LiveMeshController.PoseMode.VIO_TAGS -> {
+                tagTracker.mode = TagTracker.Mode.VIO_PLUS_TAGS
+                processor.preferTagPose = false
+                AppSettings.saveTagMode(this, TagTracker.Mode.VIO_PLUS_TAGS)
+                if (liveMesh.active && vio?.initialized != true) {
+                    vio?.let { v ->
+                        v.tracking = true
+                        startWarmup()
+                    }
+                }
+            }
+            LiveMeshController.PoseMode.TAGS -> {
+                tagTracker.mode = TagTracker.Mode.TAGS_ONLY
+                processor.preferTagPose = true
+                AppSettings.saveTagMode(this, TagTracker.Mode.TAGS_ONLY)
+            }
+            LiveMeshController.PoseMode.VIO -> {
+                tagTracker.mode = TagTracker.Mode.OFF
+                processor.preferTagPose = false
+                AppSettings.saveTagMode(this, TagTracker.Mode.OFF)
+                if (liveMesh.active && vio?.initialized != true) {
+                    vio?.let { v ->
+                        v.tracking = true
+                        startWarmup()
+                    }
+                }
+            }
+            LiveMeshController.PoseMode.BOARD -> {
+                tagTracker.mode = TagTracker.Mode.OFF
+                processor.preferTagPose = false
             }
         }
         liveMesh.setPoseMode(livePoseMode)
@@ -793,9 +821,12 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
     }
 
     private fun resetLiveMeshAndVioIfDiverged() {
-        if (livePoseMode == LiveMeshController.PoseMode.TAGS) {
+        if (livePoseMode == LiveMeshController.PoseMode.TAGS || livePoseMode == LiveMeshController.PoseMode.VIO_TAGS) {
             tagTracker.reset()
-        } else if (livePoseMode == LiveMeshController.PoseMode.VIO && (vio?.lastSpeedMps ?: 0.0) > 1.0) {
+        }
+        if ((livePoseMode == LiveMeshController.PoseMode.VIO || livePoseMode == LiveMeshController.PoseMode.VIO_TAGS) &&
+            (vio?.lastSpeedMps ?: 0.0) > 1.0
+        ) {
             stopVio()
             ensureVio {
                 vio?.let { v ->
@@ -960,8 +991,8 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         if (::tagTracker.isInitialized) {
             tagTracker.setTagSizeMm(st.tagSizeMm)
             tagTracker.maskLaser = st.tagMaskLaser
-            tagTracker.enabled = st.tagTrackerEnabled
-            processor.preferTagPose = st.tagTrackerEnabled
+            tagTracker.mode = st.tagMode
+            processor.preferTagPose = st.tagMode == TagTracker.Mode.TAGS_ONLY
         }
         syncRangeSettings()
         camera.applySettings(st)
@@ -1878,7 +1909,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                 val skipped = processor.rangeSkippedFrames
                 val laserPts = f(H.LASER_POINTS).let { if (it.isNaN()) 0 else it.toInt() }
                 val vioText = when {
-                    tagTracker.enabled && processor.preferTagPose -> tagStatusSummary()
+                    tagTracker.enabled -> tagStatusSummary()
                     vio == null -> "VIO off"
                     vio?.tracking != true -> "VIO paused"
                     vio?.initialized == true -> "SuperVINS OK"
@@ -1900,7 +1931,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                 }
                 val line2 = "$vioText · Focus $targetCm cm ($loCm–$hiCm cm)"
                 body = "$line1\n$line2"
-                val poseBtnLabel = if (tagTracker.enabled && processor.preferTagPose) "Pose: Tags" else "Pose: VIO"
+                val poseBtnLabel = "Pose: " + tagTracker.mode.label
                 val startRes = if (isLaserOnly) R.string.act_start_laser_only else R.string.act_start_fusion
                 acts = listOf(
                     Act(getString(if (scanOn || rangePausedByApp || processor.recordingActive) R.string.act_pause else if (open) R.string.act_resume else startRes)) {
@@ -1930,7 +1961,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                     ?: info?.let { selectedSplatStillSizes(it).firstOrNull() }?.let { "${it.width}×${it.height}" }
                     ?: "high-res"
                 val vioText = when {
-                    tagTracker.enabled && processor.preferTagPose -> tagStatusSummary()
+                    tagTracker.enabled -> tagStatusSummary()
                     vio == null -> "VIO off"
                     vio?.tracking != true -> "VIO off (timer)"
                     vio?.initialized == true -> "SuperVINS motion"
@@ -1944,7 +1975,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                 val line2 = "$vioText · $targetSize · Range gate off · Autofocus"
                 body = "$line1\n$line2"
                 val trackLabel = if (vio?.tracking == true) "Stop VIO" else "Track VIO"
-                val poseBtnLabel = if (tagTracker.enabled && processor.preferTagPose) "Pose: Tags" else "Tags: OFF"
+                val poseBtnLabel = "Pose: " + tagTracker.mode.label
                 acts = listOf(
                     Act(getString(if (running) R.string.act_pause else if (open) R.string.act_resume else R.string.act_start_splat)) {
                         toggleSplatCapture()
@@ -2079,11 +2110,15 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
             renderWizard()
             return
         }
-        // Tag Constellation mode tracks 12 mm ArUco stickers directly (no IMU / VIO warmup needed).
-        if (tagTracker.enabled && processor.preferTagPose) {
+        // Pure Tags-Only (Turntable) mode tracks 12 mm ArUco stickers without IMU / VIO warmup.
+        // Hybrid VIO + Tags runs SuperVINS warmup AND fuses 12 mm tags alongside it.
+        if (tagTracker.mode == TagTracker.Mode.TAGS_ONLY) {
             if (photoDir == null) tagTracker.reset()
             performScanStart(laserOnly = laserOnly)
             return
+        }
+        if (tagTracker.mode == TagTracker.Mode.VIO_PLUS_TAGS && photoDir == null) {
+            tagTracker.reset()
         }
         // every start needs the warm-up before the scan runs
         if (vio != null && vio?.warmupDone != true) {
@@ -2192,11 +2227,14 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
             renderWizard()
             return
         }
-        // Tag Constellation mode tracks 12 mm ArUco stickers directly (turntable & smooth parts).
-        if (tagTracker.enabled && processor.preferTagPose) {
+        // Pure Tags-Only (Turntable) mode skips VIO warmup; Hybrid VIO + Tags warms up SuperVINS AND fuses tags.
+        if (tagTracker.mode == TagTracker.Mode.TAGS_ONLY) {
             tagTracker.reset()
             startSplatCapture()
             return
+        }
+        if (tagTracker.mode == TagTracker.Mode.VIO_PLUS_TAGS) {
+            tagTracker.reset()
         }
         // Auto-start SuperVINS VIO so Splat photos get metric motion-triggered capture & VIO-seeded SfM.
         if (vio != null && vio?.warmupDone != true) {
@@ -2484,9 +2522,32 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
 
     private fun tagStatusSummary(): String {
         val snap = tagTracker.latest
+        val sizeStr = String.format(Locale.US, "%.0f", tagTracker.tagSizeMm)
+        if (tagTracker.mode == TagTracker.Mode.VIO_PLUS_TAGS) {
+            val vioReady = vio?.initialized == true
+            if (!vioReady) {
+                val seen = snap?.visibleTags ?: 0
+                val vioState = if (vio?.tracking == true) "VIO init" else "VIO paused"
+                return if (seen > 0) "VIO+Tags · $vioState · $seen tags seen" else "VIO+Tags · $vioState"
+            }
+            return when {
+                snap == null -> "VIO+Tags · SuperVINS active"
+                snap.isHybridLocked ->
+                    String.format(
+                        Locale.US,
+                        "VIO+Tags locked · %d vis / %d map · %.2f px",
+                        snap.visibleTags, snap.totalMappedTags, snap.reprojRmsPx,
+                    )
+                snap.totalMappedTags > 0 ->
+                    "VIO+Tags bridging · ${snap.visibleTags} vis / ${snap.totalMappedTags} map"
+                snap.visibleTags > 0 ->
+                    "VIO+Tags · ${snap.visibleTags} tags seeding"
+                else -> "VIO+Tags · SuperVINS active (0 tags)"
+            }
+        }
         return when {
             snap == null || snap.visibleTags == 0 ->
-                "Tags (${String.format(Locale.US, "%.0f", tagTracker.tagSizeMm)} mm): aim at stickers"
+                "Tags ($sizeStr mm): aim at stickers"
             snap.poseValid ->
                 String.format(
                     Locale.US,
@@ -2497,18 +2558,20 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         }
     }
 
-    /** Quick picker for SuperVINS VIO vs. 12 mm ArUco Tag Constellation + A4 PDF printing. */
+    /** Quick picker for SuperVINS VIO, Handheld VIO + 12 mm Tags, Turntable Tags Only, & A4 PDF printing. */
     private fun showTagModeDialog() {
         val sizeStr = String.format(Locale.US, "%.0f", tagTracker.tagSizeMm)
-        val usingTags = tagTracker.enabled && processor.preferTagPose
+        val cur = tagTracker.mode
         val items = mutableListOf(
-            (if (!usingTags) "✓ " else "") + "SuperVINS VIO (marker-free)",
-            (if (usingTags) "✓ " else "") + "$sizeStr mm ArUco Tags (turntable & smooth parts)",
+            (if (cur == TagTracker.Mode.OFF) "✓ " else "") + "SuperVINS VIO (marker-free)",
+            (if (cur == TagTracker.Mode.VIO_PLUS_TAGS) "✓ " else "") + "VIO + $sizeStr mm Tags (Handheld — VIO + stickers)",
+            (if (cur == TagTracker.Mode.TAGS_ONLY) "✓ " else "") + "$sizeStr mm Tags Only (Turntable / no IMU)",
             "Print $sizeStr mm Tag Sheet (A4 PDF · 120 stickers)",
         )
-        if (usingTags) {
+        if (cur != TagTracker.Mode.OFF) {
             items.add("Reset 3D tag constellation map")
-        } else if (vio != null) {
+        }
+        if (cur != TagTracker.Mode.TAGS_ONLY && vio != null) {
             items.add(if (vio?.tracking == true) "Stop VIO tracking" else "Start VIO tracking now")
         }
         AlertDialog.Builder(this)
@@ -2516,10 +2579,10 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
             .setItems(items.toTypedArray()) { _, which ->
                 when (which) {
                     0 -> {
-                        tagTracker.enabled = false
+                        tagTracker.mode = TagTracker.Mode.OFF
                         processor.preferTagPose = false
-                        AppSettings.saveTagTrackerEnabled(this, false)
-                        if (livePoseMode == LiveMeshController.PoseMode.TAGS) {
+                        AppSettings.saveTagMode(this, TagTracker.Mode.OFF)
+                        if (livePoseMode == LiveMeshController.PoseMode.TAGS || livePoseMode == LiveMeshController.PoseMode.VIO_TAGS) {
                             livePoseMode = LiveMeshController.PoseMode.VIO
                             liveMesh.setPoseMode(livePoseMode)
                             updateLiveMeshButtons()
@@ -2528,26 +2591,38 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                         status("Pose source: SuperVINS VIO")
                     }
                     1 -> {
-                        tagTracker.enabled = true
+                        tagTracker.mode = TagTracker.Mode.VIO_PLUS_TAGS
+                        processor.preferTagPose = false
+                        AppSettings.saveTagMode(this, TagTracker.Mode.VIO_PLUS_TAGS)
+                        livePoseMode = LiveMeshController.PoseMode.VIO_TAGS
+                        liveMesh.setPoseMode(livePoseMode)
+                        updateLiveMeshButtons()
+                        if (vio != null && vio?.tracking != true) toggleVioTracking()
+                        renderWizard()
+                        status("Pose source: Handheld VIO + $sizeStr mm Tags")
+                    }
+                    2 -> {
+                        tagTracker.mode = TagTracker.Mode.TAGS_ONLY
                         processor.preferTagPose = true
-                        AppSettings.saveTagTrackerEnabled(this, true)
+                        AppSettings.saveTagMode(this, TagTracker.Mode.TAGS_ONLY)
                         livePoseMode = LiveMeshController.PoseMode.TAGS
                         liveMesh.setPoseMode(livePoseMode)
                         updateLiveMeshButtons()
                         renderWizard()
-                        status("Pose source: $sizeStr mm ArUco Tags (point at stickers)")
-                    }
-                    2 -> {
-                        TagSheetExporter.saveAndShareA4Pdf(this, tagTracker.tagSizeMm)
+                        status("Pose source: $sizeStr mm Tags Only (Turntable)")
                     }
                     3 -> {
-                        if (usingTags) {
+                        TagSheetExporter.saveAndShareA4Pdf(this, tagTracker.tagSizeMm)
+                    }
+                    4 -> {
+                        if (cur != TagTracker.Mode.OFF) {
                             tagTracker.reset()
                             status("3D tag constellation map reset")
                         } else {
                             toggleVioTracking()
                         }
                     }
+                    5 -> toggleVioTracking()
                 }
             }
             .setNegativeButton(android.R.string.cancel, null)

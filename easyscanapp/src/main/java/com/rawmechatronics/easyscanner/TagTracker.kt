@@ -15,6 +15,20 @@ import kotlin.math.abs
  */
 class TagTracker(initialTagSizeMm: Double = TagSheetPdf.DEFAULT_TAG_SIZE_MM) {
 
+    enum class Mode(val label: String, val prefValue: String) {
+        OFF("VIO", "off"),
+        VIO_PLUS_TAGS("VIO+Tags", "vio_tags"),
+        TAGS_ONLY("Tags", "tags_only");
+
+        companion object {
+            fun fromPref(v: String?): Mode = when (v) {
+                "vio_tags" -> VIO_PLUS_TAGS
+                "tags_only" -> TAGS_ONLY
+                else -> OFF
+            }
+        }
+    }
+
     data class DetectedTag(
         val id: Int,
         /** 8 floats: `[c0x, c0y, c1x, c1y, c2x, c2y, c3x, c3y]` in analysis-frame pixels. */
@@ -35,11 +49,16 @@ class TagTracker(initialTagSizeMm: Double = TagSheetPdf.DEFAULT_TAG_SIZE_MM) {
         val detectMs: Double,
         val frameW: Int,
         val frameH: Int,
+        /** 0 = none, 1 = tags_only, 2 = vio+tags locked, 3 = vio+tags bridging. */
+        val poseSource: Int = 0,
     ) {
         val poseValid: Boolean get() = pose16 != null
+        val isHybridLocked: Boolean get() = poseSource == POSE_SRC_HYBRID_LOCKED
+        val isHybridBridging: Boolean get() = poseSource == POSE_SRC_HYBRID_BRIDGE
     }
 
-    @Volatile var enabled: Boolean = false
+    @Volatile var mode: Mode = Mode.OFF
+    val enabled: Boolean get() = mode != Mode.OFF
     @Volatile var maskLaser: Boolean = true
     @Volatile var tagSizeMm: Double = initialTagSizeMm.coerceIn(4.0, 200.0)
         private set
@@ -50,7 +69,7 @@ class TagTracker(initialTagSizeMm: Double = TagSheetPdf.DEFAULT_TAG_SIZE_MM) {
     private var handle: Long = 0L
     private val poseBuf = DoubleArray(16)
     private val detBuf = FloatArray(MAX_TAGS * DET_STRIDE)
-    private val statsBuf = DoubleArray(6)
+    private val statsBuf = DoubleArray(7)
 
     fun setTagSizeMm(sizeMm: Double) {
         val clamped = sizeMm.coerceIn(4.0, 200.0)
@@ -83,7 +102,8 @@ class TagTracker(initialTagSizeMm: Double = TagSheetPdf.DEFAULT_TAG_SIZE_MM) {
     }
 
     /**
-     * Runs tag detection + constellation PnP on one camera Y-plane frame.
+     * Runs tag detection + constellation PnP (or Hybrid VIO + Tags SE(3) fusion when
+     * [vioPose16] is non-null in [Mode.VIO_PLUS_TAGS]) on one camera Y-plane frame.
      * Called on [FrameProcessor]'s processing thread.
      */
     fun processFrame(
@@ -96,10 +116,13 @@ class TagTracker(initialTagSizeMm: Double = TagSheetPdf.DEFAULT_TAG_SIZE_MM) {
         cx: Double,
         cy: Double,
         dist5: DoubleArray?,
+        vioPose16: DoubleArray? = null,
     ): Snapshot? {
-        if (!enabled || !NativeLib.hasSuperVins) return null
+        val curMode = mode
+        if (curMode == Mode.OFF || !NativeLib.hasSuperVins) return null
         val yDup = yBuf.duplicate()
         yDup.rewind()
+        val feedVio = if (curMode == Mode.VIO_PLUS_TAGS) vioPose16 else null
         val count: Int
         val poseCopy: DoubleArray?
         val tagsList: ArrayList<DetectedTag>
@@ -107,6 +130,7 @@ class TagTracker(initialTagSizeMm: Double = TagSheetPdf.DEFAULT_TAG_SIZE_MM) {
         val totalMapped: Int
         val rms: Double
         val ms: Double
+        val srcCode: Int
 
         synchronized(lock) {
             if (handle == 0L) {
@@ -122,6 +146,7 @@ class TagTracker(initialTagSizeMm: Double = TagSheetPdf.DEFAULT_TAG_SIZE_MM) {
                 NativeLib.nativeTagProcessFrame(
                     handle, yDup, yStride, width, height,
                     fx, fy, cx, cy, dist5,
+                    feedVio,
                     poseBuf, detBuf, statsBuf,
                 )
             } catch (t: Throwable) {
@@ -134,6 +159,7 @@ class TagTracker(initialTagSizeMm: Double = TagSheetPdf.DEFAULT_TAG_SIZE_MM) {
             totalMapped = statsBuf[3].toInt()
             rms = statsBuf[4]
             ms = statsBuf[5]
+            srcCode = statsBuf[6].toInt()
 
             tagsList = ArrayList(count)
             for (i in 0 until count) {
@@ -162,6 +188,7 @@ class TagTracker(initialTagSizeMm: Double = TagSheetPdf.DEFAULT_TAG_SIZE_MM) {
             detectMs = ms,
             frameW = width,
             frameH = height,
+            poseSource = srcCode,
         )
         latest = snap
         return snap
@@ -171,6 +198,10 @@ class TagTracker(initialTagSizeMm: Double = TagSheetPdf.DEFAULT_TAG_SIZE_MM) {
         private const val TAG = "TagTracker"
         const val DET_STRIDE = 12
         const val MAX_TAGS = 64
+        const val POSE_SRC_NONE = 0
+        const val POSE_SRC_TAGS_ONLY = 1
+        const val POSE_SRC_HYBRID_LOCKED = 2
+        const val POSE_SRC_HYBRID_BRIDGE = 3
 
         /**
          * Exact projective center of a convex quad (intersection of diagonals c0-c2 and c1-c3).

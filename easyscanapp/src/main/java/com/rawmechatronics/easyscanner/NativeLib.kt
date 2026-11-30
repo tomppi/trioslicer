@@ -58,6 +58,7 @@ internal object NativeLib {
         y: ByteBuffer, yStride: Int, width: Int, height: Int,
         fx: Double, fy: Double, cx: Double, cy: Double,
         dist5: DoubleArray?,
+        vioPose16: DoubleArray?,
         outPose16: DoubleArray,
         outDetections: FloatArray,
         outStats: DoubleArray,

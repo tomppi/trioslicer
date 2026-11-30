@@ -43,9 +43,16 @@ data class AppSettings(
     val captureToleranceCm: Int,
     /** Sub-pixel ArUco (DICT_4X4_50) 3D tag constellation tracker settings. */
     val tagTrackerEnabled: Boolean = false,
+    val tagTurntableOnly: Boolean = false,
     val tagSizeMm: Double = TagSheetPdf.DEFAULT_TAG_SIZE_MM,
     val tagMaskLaser: Boolean = true,
 ) {
+    val tagMode: TagTracker.Mode
+        get() = when {
+            !tagTrackerEnabled -> TagTracker.Mode.OFF
+            tagTurntableOnly -> TagTracker.Mode.TAGS_ONLY
+            else -> TagTracker.Mode.VIO_PLUS_TAGS
+        }
     data class Board(val squaresX: Int, val squaresY: Int, val squareMm: Double, val markerMm: Double, val dict: Int) {
         /** Identifies the board, so changing any number un-confirms it. */
         val key get() = "${squaresX}x$squaresY/$squareMm/$markerMm/$dict"
@@ -196,6 +203,7 @@ data class AppSettings(
                 captureRangeEnabled = p.getBoolean("capture_range_enabled", true),
                 captureToleranceCm = p.getInt("capture_tolerance_cm", 12).coerceIn(4, 40),
                 tagTrackerEnabled = p.getBoolean("tag_tracker_enabled", false),
+                tagTurntableOnly = p.getBoolean("tag_turntable_only", false),
                 tagSizeMm = dbl("tag_size_mm", TagSheetPdf.DEFAULT_TAG_SIZE_MM).coerceIn(4.0, 200.0),
                 tagMaskLaser = p.getBoolean("tag_mask_laser", true),
             )
@@ -211,9 +219,10 @@ data class AppSettings(
                 .apply()
         }
 
-        fun saveTagTrackerEnabled(ctx: Context, enabled: Boolean) {
+        fun saveTagMode(ctx: Context, mode: TagTracker.Mode) {
             PreferenceManager.getDefaultSharedPreferences(ctx).edit()
-                .putBoolean("tag_tracker_enabled", enabled)
+                .putBoolean("tag_tracker_enabled", mode != TagTracker.Mode.OFF)
+                .putBoolean("tag_turntable_only", mode == TagTracker.Mode.TAGS_ONLY)
                 .apply()
         }
 

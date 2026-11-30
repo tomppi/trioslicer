@@ -136,8 +136,14 @@
     <PreferenceCategory android:title="12 mm Tracking Tags (ArUco DICT_4X4_50)">
         <SwitchPreferenceCompat
             android:key="tag_tracker_enabled"
-            android:title="Track 12 mm ArUco tags"
-            android:summary="Solve 6-DoF pose from printed DICT_4X4_50 stickers (turntable &amp; featureless parts)"
+            android:title="Track 12 mm ArUco tags with VIO"
+            android:summary="Fuse printed DICT_4X4_50 stickers with SuperVINS VIO for zero-drift handheld tracking and laser masking"
+            android:defaultValue="false" />
+        <SwitchPreferenceCompat
+            android:key="tag_turntable_only"
+            android:title="Tags only (Turntable / disable IMU)"
+            android:summary="Ignore VIO/IMU and track solely from the 3D tag constellation (for rotating turntables)"
+            android:dependency="tag_tracker_enabled"
             android:defaultValue="false" />
         <EditTextPreference
             android:key="tag_size_mm"
