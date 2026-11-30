@@ -666,11 +666,96 @@ function picker(parent, label, object, key, options, onChange) {
     line.appendChild(select);
 }
 
-function buildSettingsPanel(viewer, rig) {
+function scaleSceneBytes(rawBuffer, ext, factor) {
+    if (!isFinite(factor) || Math.abs(factor - 1) < 1e-3) {
+        return new Uint8Array(rawBuffer);
+    }
+    const copy = rawBuffer.slice(0);
+    const view = new DataView(copy);
+    if (ext === 'splat') {
+        const count = Math.floor(copy.byteLength / 32);
+        for (let i = 0; i < count; i++) {
+            const b = i * 32;
+            view.setFloat32(b + 12, view.getFloat32(b + 12, true) * factor, true);
+            view.setFloat32(b + 16, view.getFloat32(b + 16, true) * factor, true);
+            view.setFloat32(b + 20, view.getFloat32(b + 20, true) * factor, true);
+        }
+        return new Uint8Array(copy);
+    }
+    if (ext === 'ply') {
+        const bytes = new Uint8Array(copy);
+        const headBytes = bytes.subarray(0, Math.min(bytes.length, 65536));
+        let head = '';
+        for (let i = 0; i < headBytes.length; i++) head += String.fromCharCode(headBytes[i]);
+        const headerEnd = head.indexOf('end_header');
+        if (headerEnd < 0 || !/format\s+binary_little_endian/.test(head.slice(0, headerEnd))) {
+            return new Uint8Array(rawBuffer);
+        }
+        const lines = head.slice(0, headerEnd).split('\n').map((l) => l.trim());
+        const vertexLine = lines.find((l) => l.startsWith('element vertex '));
+        const count = vertexLine ? parseInt(vertexLine.split(' ').pop(), 10) : 0;
+        const startIdx = lines.findIndex((l) => l.startsWith('element vertex '));
+        const props = [];
+        for (let i = startIdx + 1; i < lines.length; i++) {
+            const l = lines[i];
+            if (!l) continue;
+            if (!l.startsWith('property float ')) break;
+            props.push(l.split(' ')[2]);
+        }
+        const s0 = props.indexOf('scale_0');
+        const s1 = props.indexOf('scale_1');
+        const s2 = props.indexOf('scale_2');
+        if (count > 0 && s0 >= 0 && s1 >= 0 && s2 >= 0) {
+            const stride = props.length * 4;
+            let offset = headerEnd + 'end_header'.length;
+            while (offset < bytes.length && (bytes[offset] === 13 || bytes[offset] === 10)) offset++;
+            const logDelta = Math.log(Math.max(1e-4, factor));
+            for (let i = 0; i < count; i++) {
+                const base = offset + i * stride;
+                if (base + stride > copy.byteLength) break;
+                view.setFloat32(base + s0 * 4, view.getFloat32(base + s0 * 4, true) + logDelta, true);
+                view.setFloat32(base + s1 * 4, view.getFloat32(base + s1 * 4, true) + logDelta, true);
+                view.setFloat32(base + s2 * 4, view.getFloat32(base + s2 * 4, true) + logDelta, true);
+            }
+            return bytes;
+        }
+    }
+    return new Uint8Array(rawBuffer);
+}
+
+function buildSettingsPanel(viewer, rig, scaleHooks) {
     panelBody.innerHTML = '';
     const rerender = () => { applyRenderSettings(viewer); requestRedraw(); };
 
     const splatting = group(panelBody, 'Splatting');
+    if (scaleHooks) {
+        const scaleObj = { splatScale: scaleHooks.getScale() };
+        slider(splatting, 'Point / splat scale', scaleObj, 'splatScale', 0.05, 2.0, 0.05, () => {
+            scaleHooks.setScale(scaleObj.splatScale);
+        });
+        const presetRow = element('div', 'row');
+        const sharpBtn = element('button', 'hud-button', 'Sharp points (0.15x)');
+        sharpBtn.addEventListener('click', () => {
+            scaleHooks.setScale(0.15);
+            renderSettings.preBlurAmount = 0.0;
+            renderSettings.focalAdjustment = 1.0;
+            saveSettings();
+            applyRenderSettings(viewer);
+            buildSettingsPanel(viewer, rig, scaleHooks);
+        });
+        const normalBtn = element('button', 'hud-button', 'Normal (1.0x)');
+        normalBtn.addEventListener('click', () => {
+            scaleHooks.setScale(1.0);
+            renderSettings.preBlurAmount = RENDER_DEFAULTS.preBlurAmount;
+            renderSettings.focalAdjustment = RENDER_DEFAULTS.focalAdjustment;
+            saveSettings();
+            applyRenderSettings(viewer);
+            buildSettingsPanel(viewer, rig, scaleHooks);
+        });
+        presetRow.appendChild(sharpBtn);
+        presetRow.appendChild(normalBtn);
+        splatting.appendChild(presetRow);
+    }
     checkbox(splatting, 'Precalculate SH', renderSettings, 'precalculateEnabled', rerender);
     checkbox(splatting, 'Repack textures', renderSettings, 'repackEnabled', rerender);
     checkbox(splatting, 'Cull by alpha', renderSettings, 'detailCullingAlphaEnabled', rerender);
@@ -706,8 +791,9 @@ function buildSettingsPanel(viewer, rig) {
     resetButton.addEventListener('click', () => {
         Object.assign(renderSettings, RENDER_DEFAULTS);
         Object.assign(controlSettings, CONTROL_DEFAULTS);
+        if (scaleHooks) scaleHooks.setScale(1.0);
         saveSettings();
-        buildSettingsPanel(viewer, rig);
+        buildSettingsPanel(viewer, rig, scaleHooks);
         applyRenderSettings(viewer);
         rig.reset();
     });
@@ -1224,7 +1310,7 @@ async function main() {
     report('bounds of ' + ext + ': ' + (bounds ? JSON.stringify({ cx: bounds.cx, cy: bounds.cy, cz: bounds.cz, radius: bounds.radius, totalCount: bounds.totalCount }) : 'null'));
 
     const data = await SplatLoader.parseSplatData(type, new Uint8Array(buffer));
-    const splat = await SplatUtils.createSplat(data);
+    let currentSplat = await SplatUtils.createSplat(data);
     report('splat created');
 
     const container = document.getElementById('view');
@@ -1248,7 +1334,7 @@ async function main() {
     const center = framed ? new Vector3(bounds.cx, bounds.cy, bounds.cz) : new Vector3(0, 0, 0);
     const radius = framed ? bounds.radius : 1;
 
-    viewer.getScene().add(splat);
+    viewer.getScene().add(currentSplat);
     setViewerConfig(viewer, {
         pipeline: {
             Background: {
@@ -1304,13 +1390,55 @@ async function main() {
     }
     requestAnimationFrame(frame);
 
+    let activeSplatScale = 1.0;
+    let scaleTimer = null;
+    let scaleRebuilding = false;
+    let queuedScale = null;
+    const canScale = ext === 'splat' || ext === 'ply';
+
+    async function applyLiveSplatScale(factor) {
+        if (scaleRebuilding) { queuedScale = factor; return; }
+        scaleRebuilding = true;
+        try {
+            const scaledBytes = scaleSceneBytes(buffer, ext, factor);
+            const nextData = await SplatLoader.parseSplatData(type, scaledBytes);
+            const nextSplat = await SplatUtils.createSplat(nextData);
+            const scene = viewer.getScene();
+            if (currentSplat) {
+                scene.remove(currentSplat);
+                if (typeof currentSplat.dispose === 'function') currentSplat.dispose();
+            }
+            currentSplat = nextSplat;
+            scene.add(currentSplat);
+            requestRedraw();
+        } catch (e) {
+            report('scale rebuild failed: ' + e);
+        } finally {
+            scaleRebuilding = false;
+            if (queuedScale !== null) {
+                const next = queuedScale;
+                queuedScale = null;
+                applyLiveSplatScale(next);
+            }
+        }
+    }
+
+    const scaleHooks = canScale ? {
+        getScale: () => activeSplatScale,
+        setScale: (v) => {
+            activeSplatScale = Math.max(0.05, Math.min(2.0, Number(v) || 1.0));
+            if (scaleTimer) clearTimeout(scaleTimer);
+            scaleTimer = setTimeout(() => applyLiveSplatScale(activeSplatScale), 120);
+        },
+    } : null;
+
     document.getElementById('fit').addEventListener('click', () => rig.reset());
     document.getElementById('settings').addEventListener('click', () => {
         if (cropper && cropper.active) cropper.setActive(false);
         panelEl.classList.toggle('open');
     });
     document.getElementById('panel-close').addEventListener('click', () => panelEl.classList.remove('open'));
-    buildSettingsPanel(viewer, rig);
+    buildSettingsPanel(viewer, rig, scaleHooks);
 
     statusEl.textContent = '';
     requestRedraw();

@@ -35,22 +35,44 @@ object SplatExporter {
             if (z < minz) minz = z; if (z > maxz) maxz = z
         }
         val cx = (minx + maxx) / 2f; val cy = (miny + maxy) / 2f; val cz = (minz + maxz) / 2f
-        val vol = ((maxx - minx) * (maxy - miny) * (maxz - minz)).coerceAtLeast(1f)
-        // Voxel-downsample so viewers stay responsive. The hybrid preview passes 0
-        // to keep every laser point; CloudView already caps its own display set.
-        val voxel = if (voxelMm > 0f) voxelMm else if (n > 150000) 4.0f else 3.0f
-        val scaleOut = voxel * 0.8f
         val seen = HashSet<Int>()
         val sel = ArrayList<Int>(Math.min(n, 80000))
         for (i in 0 until n) {
             if (voxelMm <= 0f) { sel.add(i); continue }
             val o = start + i * stride
-            val kx = Math.floor((bb.getFloat(o) / voxel).toDouble()).toInt() + 512
-            val ky = Math.floor((bb.getFloat(o + 4) / voxel).toDouble()).toInt() + 512
-            val kz = Math.floor((bb.getFloat(o + 8) / voxel).toDouble()).toInt() + 512
+            val kx = Math.floor((bb.getFloat(o) / voxelMm).toDouble()).toInt() + 512
+            val ky = Math.floor((bb.getFloat(o + 4) / voxelMm).toDouble()).toInt() + 512
+            val kz = Math.floor((bb.getFloat(o + 8) / voxelMm).toDouble()).toInt() + 512
             val key = (kx shl 20) or (ky shl 10) or kz
             if (seen.add(key)) sel.add(i)
         }
+        if (sel.isEmpty()) return 0
+
+        // Estimate crisp isotropic Gaussian radius from 5th-95th percentile object span and point
+        // density (immune to stray outliers and unit-agnostic across mm/m clouds). Aholo renders
+        // Gaussians out to ~3 sigma, so ~0.28 * spacing gives razor-sharp points instead of blobs.
+        val sampleStep = (sel.size / 20_000).coerceAtLeast(1)
+        val sampleCap = (sel.size + sampleStep - 1) / sampleStep
+        val sx = FloatArray(sampleCap); val sy = FloatArray(sampleCap); val sz = FloatArray(sampleCap)
+        var sn = 0
+        var siSample = 0
+        while (siSample < sel.size && sn < sampleCap) {
+            val o = start + sel[siSample] * stride
+            sx[sn] = bb.getFloat(o); sy[sn] = bb.getFloat(o + 4); sz[sn] = bb.getFloat(o + 8)
+            sn++
+            siSample += sampleStep
+        }
+        java.util.Arrays.sort(sx, 0, sn)
+        java.util.Arrays.sort(sy, 0, sn)
+        java.util.Arrays.sort(sz, 0, sn)
+        val lo = (sn * 0.05).toInt().coerceIn(0, sn - 1)
+        val hi = (sn * 0.95).toInt().coerceIn(lo, sn - 1)
+        val p95Span = maxOf(sx[hi] - sx[lo], sy[hi] - sy[lo], sz[hi] - sz[lo])
+            .takeIf { it > 1e-4f }
+            ?: maxOf(maxx - minx, maxy - miny, maxz - minz).coerceAtLeast(1e-3f)
+        val densityScale = (p95Span / kotlin.math.sqrt(sel.size.toFloat()).coerceAtLeast(25f) * 0.28f)
+            .coerceIn(p95Span * 0.00035f, p95Span * 0.005f)
+        val scaleOut = if (voxelMm > 0f) minOf(voxelMm * 0.35f, densityScale).coerceAtLeast(p95Span * 0.00035f) else densityScale
         val buf = ByteBuffer.allocate(sel.size * 32).order(ByteOrder.LITTLE_ENDIAN)
         for (si in 0 until sel.size) {
             val i = sel[si]

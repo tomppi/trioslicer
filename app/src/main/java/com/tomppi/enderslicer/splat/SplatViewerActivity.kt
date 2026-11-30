@@ -52,6 +52,9 @@ class SplatViewerActivity : ComponentActivity() {
     private data class PreparedView(
         val viewFile: File,
         val transform: SplatPlyCropper.PreviewTransform,
+        val isPointCloudPly: Boolean = false,
+        val displayedPoints: Int = 0,
+        val totalPoints: Int = 0,
     )
 
     @Volatile private var currentSourceFile: File? = null
@@ -59,6 +62,10 @@ class SplatViewerActivity : ComponentActivity() {
     @Volatile private var currentTransform: SplatPlyCropper.PreviewTransform = SplatPlyCropper.PreviewTransform.IDENTITY
     private var activeWebView: WebView? = null
     private var headerTitle by mutableStateOf("")
+    private var pointSubtitle by mutableStateOf<String?>(null)
+    private var showRawToggle by mutableStateOf(false)
+    private var rawNoLimit by mutableStateOf(false)
+    private var rebuildingRaw by mutableStateOf(false)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -83,31 +90,82 @@ class SplatViewerActivity : ComponentActivity() {
         val startCrop = intent.getBooleanExtra(EXTRA_START_CROP, false)
         headerTitle = initialTitle
         currentSourceFile = file
-        val prepared = prepareViewFile(file)
-        currentViewFile = prepared.viewFile
-        currentTransform = prepared.transform
+        val prepared = prepareViewFile(file, noLimit = false)
+        applyPreparedMeta(prepared)
 
         setContent {
             MaterialTheme(colorScheme = darkColorScheme()) {
                 SplatViewerScreen(
                     title = headerTitle,
+                    subtitle = pointSubtitle,
+                    showRawToggle = showRawToggle,
+                    rawNoLimit = rawNoLimit,
+                    rebuildingRaw = rebuildingRaw,
                     startCrop = startCrop,
+                    onToggleRaw = { toggleRawNoLimit() },
                     onClose = { finish() },
                 )
             }
         }
     }
 
-    private fun prepareViewFile(file: File): PreparedView {
+    private fun applyPreparedMeta(prepared: PreparedView) {
+        currentViewFile = prepared.viewFile
+        currentTransform = prepared.transform
+        showRawToggle = prepared.isPointCloudPly
+        pointSubtitle = if (prepared.isPointCloudPly && prepared.totalPoints > 0) {
+            if (prepared.displayedPoints >= prepared.totalPoints) {
+                String.format(Locale.US, "%,d pts (Raw)", prepared.totalPoints)
+            } else {
+                String.format(Locale.US, "%,d / %,d pts (1M cap)", prepared.displayedPoints, prepared.totalPoints)
+            }
+        } else {
+            null
+        }
+    }
+
+    private fun toggleRawNoLimit() {
+        if (rebuildingRaw) return
+        val src = currentSourceFile ?: return
+        val nextRaw = !rawNoLimit
+        rawNoLimit = nextRaw
+        rebuildingRaw = true
+        Thread {
+            val prepared = prepareViewFile(src, noLimit = nextRaw)
+            runOnUiThread {
+                rebuildingRaw = false
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                applyPreparedMeta(prepared)
+                val msg = if (nextRaw) {
+                    String.format(Locale.US, "Raw mode ON: loaded all %,d pts", prepared.displayedPoints)
+                } else {
+                    String.format(Locale.US, "1M cap ON: %,d / %,d pts", prepared.displayedPoints, prepared.totalPoints)
+                }
+                Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+                activeWebView?.loadUrl(viewerUrl(prepared.viewFile, headerTitle, startCrop = false))
+            }
+        }.start()
+    }
+
+    private fun prepareViewFile(file: File, noLimit: Boolean = rawNoLimit): PreparedView {
         if (file.extension.lowercase() == "ply" && !SplatLibrary.isGaussianSplat(file)) {
-            val conv = convertPointCloudPlyToSplat(file)
+            val conv = convertPointCloudPlyToSplat(file, noLimit = noLimit)
             if (conv != null) return conv
         }
         return PreparedView(file, SplatPlyCropper.PreviewTransform.IDENTITY)
     }
 
     @Composable
-    private fun SplatViewerScreen(title: String, startCrop: Boolean, onClose: () -> Unit) {
+    private fun SplatViewerScreen(
+        title: String,
+        subtitle: String?,
+        showRawToggle: Boolean,
+        rawNoLimit: Boolean,
+        rebuildingRaw: Boolean,
+        startCrop: Boolean,
+        onToggleRaw: () -> Unit,
+        onClose: () -> Unit,
+    ) {
         Column(
             modifier = Modifier
                 .fillMaxSize()
@@ -121,14 +179,41 @@ class SplatViewerActivity : ComponentActivity() {
                     .fillMaxWidth()
                     .padding(horizontal = EnderSlicerDimens.Space8),
             ) {
-                Text(
-                    text = title,
-                    style = MaterialTheme.typography.titleSmall,
-                    color = ComposeColor.White,
+                Column(
                     modifier = Modifier
                         .weight(1f)
                         .padding(vertical = EnderSlicerDimens.Space8),
-                )
+                ) {
+                    Text(
+                        text = title,
+                        style = MaterialTheme.typography.titleSmall,
+                        color = ComposeColor.White,
+                        maxLines = 1,
+                    )
+                    if (subtitle != null) {
+                        Text(
+                            text = subtitle,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (rawNoLimit) ComposeColor(0xFF5EEAD4) else ComposeColor(0xFF94A3B8),
+                            maxLines = 1,
+                        )
+                    }
+                }
+                if (showRawToggle) {
+                    TextButton(
+                        onClick = onToggleRaw,
+                        enabled = !rebuildingRaw,
+                    ) {
+                        Text(
+                            text = when {
+                                rebuildingRaw -> "Loading…"
+                                rawNoLimit -> "Raw: ON"
+                                else -> "Raw: OFF"
+                            },
+                            color = if (rawNoLimit) ComposeColor(0xFF2DD4BF) else ComposeColor(0xFFCFE3F7),
+                        )
+                    }
+                }
                 TextButton(onClick = onClose) { Text("Close") }
             }
             AndroidView(
@@ -240,8 +325,7 @@ class SplatViewerActivity : ComponentActivity() {
                 if (isFinishing || isDestroyed) return@runOnUiThread
                 outcome.onSuccess { (res, target, nextPrepared) ->
                     currentSourceFile = target
-                    currentViewFile = nextPrepared.viewFile
-                    currentTransform = nextPrepared.transform
+                    applyPreparedMeta(nextPrepared)
                     val newTitle = SplatLibrary.titleOf(target)
                     headerTitle = newTitle
                     setResult(RESULT_OK)
@@ -290,19 +374,28 @@ class SplatViewerActivity : ComponentActivity() {
      * laser/mesh PLYs with the exact same 360-degree viewer as trained 3DGS scenes, and returns
      * the exact [SplatPlyCropper.PreviewTransform] so 3D box crops map losslessly back to raw PLY coords.
      */
-    private fun convertPointCloudPlyToSplat(ply: File): PreparedView? = runCatching {
+    private fun convertPointCloudPlyToSplat(ply: File, noLimit: Boolean = false): PreparedView? = runCatching {
         val outDir = File(cacheDir, "aholo-ply").apply { mkdirs() }
-        val key = "${ply.absolutePath.hashCode().toUInt()}_${ply.length()}_${ply.lastModified()}"
+        val modeTag = if (noLimit) "raw" else "1m"
+        val key = "v2_${modeTag}_${ply.absolutePath.hashCode().toUInt()}_${ply.length()}_${ply.lastModified()}"
         val out = File(outDir, "$key.splat")
         val xformFile = File(outDir, "$key.xform")
         if (out.isFile && out.length() >= 32L && xformFile.isFile) {
             val parts = xformFile.readText().trim().split(",")
-            if (parts.size == 3) {
+            if (parts.size >= 5) {
                 val ox = parts[0].toDoubleOrNull()
                 val oy = parts[1].toDoubleOrNull()
                 val oz = parts[2].toDoubleOrNull()
-                if (ox != null && oy != null && oz != null) {
-                    return@runCatching PreparedView(out, SplatPlyCropper.PreviewTransform(ox, oy, oz, swapFlipYz = true))
+                val dispN = parts[3].toIntOrNull()
+                val totN = parts[4].toIntOrNull()
+                if (ox != null && oy != null && oz != null && dispN != null && totN != null) {
+                    return@runCatching PreparedView(
+                        out,
+                        SplatPlyCropper.PreviewTransform(ox, oy, oz, swapFlipYz = true),
+                        isPointCloudPly = true,
+                        displayedPoints = dispN,
+                        totalPoints = totN,
+                    )
                 }
             }
         }
@@ -363,8 +456,8 @@ class SplatViewerActivity : ComponentActivity() {
             payloadStart++
         }
 
-        val maxPts = 350_000
-        val step = (vertexCount / maxPts).coerceAtLeast(1)
+        val maxPts = if (noLimit) Int.MAX_VALUE else DEFAULT_PLY_MAX_POINTS
+        val step = if (noLimit) 1 else (vertexCount / maxPts).coerceAtLeast(1)
         val estCount = (vertexCount + step - 1) / step
         val xs = FloatArray(estCount)
         val ys = FloatArray(estCount)
@@ -445,9 +538,30 @@ class SplatViewerActivity : ComponentActivity() {
         val cx = (minX + maxX) * 0.5f
         val cy = (minY + maxY) * 0.5f
         val cz = (minZ + maxZ) * 0.5f
-        val span = maxOf(maxX - minX, maxY - minY, maxZ - minZ).coerceAtLeast(1e-3f)
-        val ptScale = (span / kotlin.math.sqrt(n.toFloat()).coerceAtLeast(20f) * 0.85f)
-            .coerceIn(span * 0.0008f, span * 0.015f)
+
+        // Compute outlier-resistant 5th-95th percentile span so stray laser/background points
+        // never inflate the Gaussian radius into giant blurry blobs.
+        val sampleStep = (n / 20_000).coerceAtLeast(1)
+        val sampleCap = (n + sampleStep - 1) / sampleStep
+        val sx = FloatArray(sampleCap); val sy = FloatArray(sampleCap); val sz = FloatArray(sampleCap)
+        var sn = 0
+        var si = 0
+        while (si < n && sn < sampleCap) {
+            sx[sn] = xs[si]; sy[sn] = ys[si]; sz[sn] = zs[si]
+            sn++
+            si += sampleStep
+        }
+        java.util.Arrays.sort(sx, 0, sn)
+        java.util.Arrays.sort(sy, 0, sn)
+        java.util.Arrays.sort(sz, 0, sn)
+        val lo = (sn * 0.05).toInt().coerceIn(0, sn - 1)
+        val hi = (sn * 0.95).toInt().coerceIn(lo, sn - 1)
+        val p95Span = maxOf(sx[hi] - sx[lo], sy[hi] - sy[lo], sz[hi] - sz[lo])
+            .takeIf { it > 1e-4f }
+            ?: maxOf(maxX - minX, maxY - minY, maxZ - minZ).coerceAtLeast(1e-3f)
+        // Aholo renders 3D Gaussians out to ~3 sigma, so ~0.28 * spacing yields crisp laser/MVS points.
+        val ptScale = (p95Span / kotlin.math.sqrt(n.toFloat()).coerceAtLeast(25f) * 0.28f)
+            .coerceIn(p95Span * 0.00035f, p95Span * 0.005f)
 
         val buf = java.nio.ByteBuffer.allocate(n * 32).order(java.nio.ByteOrder.LITTLE_ENDIAN)
         for (i in 0 until n) {
@@ -461,8 +575,16 @@ class SplatViewerActivity : ComponentActivity() {
         val tmp = File(outDir, "$key.part")
         tmp.writeBytes(buf.array())
         tmp.renameTo(out)
-        xformFile.writeText(String.format(Locale.US, "%.8f,%.8f,%.8f", cx.toDouble(), cy.toDouble(), cz.toDouble()))
-        PreparedView(out, SplatPlyCropper.PreviewTransform(cx.toDouble(), cy.toDouble(), cz.toDouble(), swapFlipYz = true))
+        xformFile.writeText(
+            String.format(Locale.US, "%.8f,%.8f,%.8f,%d,%d", cx.toDouble(), cy.toDouble(), cz.toDouble(), n, vertexCount),
+        )
+        PreparedView(
+            out,
+            SplatPlyCropper.PreviewTransform(cx.toDouble(), cy.toDouble(), cz.toDouble(), swapFlipYz = true),
+            isPointCloudPly = true,
+            displayedPoints = n,
+            totalPoints = vertexCount,
+        )
     }.onFailure { Log.w(TAG, "PLY -> .splat conversion failed for ${ply.name}", it) }.getOrNull()
 
     private fun textAssetMime(path: String): String? = when (path.substringAfterLast('.', "").lowercase()) {
@@ -475,6 +597,7 @@ class SplatViewerActivity : ComponentActivity() {
 
     companion object {
         private const val TAG = "SplatViewer"
+        const val DEFAULT_PLY_MAX_POINTS = 1_000_000
         const val EXTRA_FILE = "splat_file"
         const val EXTRA_PATH = "splat_path"
         const val EXTRA_TITLE = "splat_title"

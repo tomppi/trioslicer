@@ -79,6 +79,18 @@ object SplatLibrary {
                     if (laserOnly.isFile) {
                         addFile(laserOnly, "$scanName · laser-only.ply", "Laser PLY")
                     }
+                    val fusedCloud = File(exportsDir, "fused-cloud.ply")
+                    if (fusedCloud.isFile) {
+                        addFile(fusedCloud, "$scanName · fused-cloud.ply", "Fused PLY")
+                    }
+                    val fusedMesh = File(exportsDir, "fused-mesh.ply")
+                    if (fusedMesh.isFile) {
+                        addFile(fusedMesh, "$scanName · fused-mesh.ply", "Fused Mesh")
+                    }
+                    val denseMvs = File(child, "dense.ply")
+                    if (denseMvs.isFile) {
+                        addFile(denseMvs, "$scanName · dense.ply", "Dense MVS")
+                    }
                 }
             }
         }
