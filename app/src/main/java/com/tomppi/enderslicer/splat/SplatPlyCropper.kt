@@ -143,17 +143,20 @@ object SplatPlyCropper {
         }
     }
 
-    /** Generates a unique non-overwriting sibling file name like `scan-cropped.splat`. */
-    fun nextCroppedFile(source: File): File {
-        val dir = source.parentFile ?: File(".")
+    /** Generates a unique non-overwriting file inside [outDir] like `scan-cropped.splat`. */
+    fun nextCroppedFile(source: File, outDir: File = source.parentFile ?: File("."), stemHint: String? = null): File {
+        outDir.mkdirs()
         val ext = source.extension
-        val rawStem = source.nameWithoutExtension
+        val rawStem = (stemHint?.takeIf { it.isNotBlank() } ?: source.nameWithoutExtension)
+            .replace(Regex("[^A-Za-z0-9._-]+"), "-")
+            .trim('-', '.')
+            .ifEmpty { "cropped" }
         val baseStem = if (rawStem.endsWith("-cropped")) rawStem else "$rawStem-cropped"
         var n = 0
         while (true) {
             val suffix = if (n == 0) "" else "-${n + 1}"
             val name = if (ext.isEmpty()) "$baseStem$suffix" else "$baseStem$suffix.$ext"
-            val cand = File(dir, name)
+            val cand = File(outDir, name)
             if (!cand.exists()) return cand
             n++
         }

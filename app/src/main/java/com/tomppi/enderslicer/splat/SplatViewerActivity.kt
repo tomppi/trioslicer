@@ -225,8 +225,13 @@ class SplatViewerActivity : ComponentActivity() {
                     rzDeg = j.optDouble("rzDeg", 0.0),
                     invert = j.optBoolean("invert", false),
                 )
-                val overwrite = j.optBoolean("overwrite", false)
-                val target = if (overwrite) src else SplatPlyCropper.nextCroppedFile(src)
+                // Always save as a new copy in SplatLibrary's primary folder so the original file
+                // is never modified and the cropped copy appears immediately in Scans & Splats.
+                val target = SplatPlyCropper.nextCroppedFile(
+                    source = src,
+                    outDir = SplatLibrary.directory(this),
+                    stemHint = headerTitle.substringBeforeLast('.'),
+                )
                 val res = SplatPlyCropper.crop(src, target, box, xform)
                 val nextPrepared = prepareViewFile(target)
                 Triple(res, target, nextPrepared)

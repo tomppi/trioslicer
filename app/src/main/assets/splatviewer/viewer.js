@@ -767,7 +767,6 @@ class CropBoxController {
         this.invertEl = document.getElementById('crop-invert');
         this.resetEl = document.getElementById('crop-reset');
         this.saveCopyEl = document.getElementById('crop-save-copy');
-        this.overwriteEl = document.getElementById('crop-overwrite');
         this.hintEl = document.getElementById('hint');
 
         this.active = false;
@@ -853,16 +852,14 @@ class CropBoxController {
             this.updateStats();
             this.draw();
         });
-        this.saveCopyEl.addEventListener('click', () => this.submitCrop(false));
-        this.overwriteEl.addEventListener('click', () => this.submitCrop(true));
+        this.saveCopyEl.addEventListener('click', () => this.submitCrop());
 
         window.__onCropDone = (ok, message) => {
             this.saving = false;
             this.saveCopyEl.disabled = false;
-            this.overwriteEl.disabled = false;
             if (ok) {
                 statusEl.classList.remove('error');
-                statusEl.textContent = message || 'Saved cropped file';
+                statusEl.textContent = message || 'Saved cropped copy';
             } else {
                 statusEl.classList.add('error');
                 statusEl.textContent = message || 'Crop failed';
@@ -870,7 +867,7 @@ class CropBoxController {
         };
     }
 
-    submitCrop(overwrite) {
+    submitCrop() {
         if (this.saving) return;
         if (!host || typeof host.applyCrop !== 'function') {
             fail('Crop saving is only available inside the app.');
@@ -878,16 +875,14 @@ class CropBoxController {
         }
         this.saving = true;
         this.saveCopyEl.disabled = true;
-        this.overwriteEl.disabled = true;
         statusEl.classList.remove('error');
-        statusEl.textContent = overwrite ? 'Cropping and overwriting…' : 'Saving cropped copy…';
+        statusEl.textContent = 'Saving cropped copy…';
         try {
             host.applyCrop(JSON.stringify({
                 cx: this.box.cx, cy: this.box.cy, cz: this.box.cz,
                 hx: this.box.hx, hy: this.box.hy, hz: this.box.hz,
                 rxDeg: this.box.rxDeg, ryDeg: this.box.ryDeg, rzDeg: this.box.rzDeg,
                 invert: this.box.invert,
-                overwrite: !!overwrite,
             }));
         } catch (e) {
             window.__onCropDone(false, 'Crop bridge error: ' + e);
