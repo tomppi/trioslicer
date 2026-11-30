@@ -119,10 +119,13 @@ internal fun SplatLibrarySheet(
             )
         } else {
             entries.forEach { entry ->
+                val ext = entry.file.extension.lowercase()
                 SplatRow(
                     entry = entry,
+                    canCrop = ext == "splat" || ext == "ply",
                     canMesh = PointCloudToMeshConverter.canConvert(entry.file),
-                    onOpen = { openSplat(context, entry) },
+                    onOpen = { openSplat(context, entry, startCrop = false) },
+                    onCrop = { openSplat(context, entry, startCrop = true) },
                     onConvertToMesh = {
                         meshTarget = entry
                         meshResult = null
@@ -343,8 +346,10 @@ internal fun SplatLibrarySheet(
 @Composable
 private fun SplatRow(
     entry: SplatLibrary.Entry,
+    canCrop: Boolean,
     canMesh: Boolean,
     onOpen: () -> Unit,
+    onCrop: () -> Unit,
     onConvertToMesh: () -> Unit,
     onDelete: () -> Unit,
 ) {
@@ -366,6 +371,9 @@ private fun SplatRow(
             )
         }
         TextButton(onClick = onOpen) { Text("View") }
+        if (canCrop) {
+            TextButton(onClick = onCrop) { Text("Crop") }
+        }
         if (canMesh) {
             TextButton(onClick = onConvertToMesh) { Text("Mesh") }
         }
@@ -381,13 +389,14 @@ private fun SplatRow(
     }
 }
 
-private fun openSplat(context: Context, entry: SplatLibrary.Entry) {
+private fun openSplat(context: Context, entry: SplatLibrary.Entry, startCrop: Boolean = false) {
     val file = entry.file
     context.startActivity(
         Intent(context, SplatViewerActivity::class.java)
             .putExtra(SplatViewerActivity.EXTRA_FILE, file.name)
             .putExtra(SplatViewerActivity.EXTRA_PATH, file.absolutePath)
-            .putExtra(SplatViewerActivity.EXTRA_TITLE, entry.displayName.substringBeforeLast('.')),
+            .putExtra(SplatViewerActivity.EXTRA_TITLE, entry.displayName.substringBeforeLast('.'))
+            .putExtra(SplatViewerActivity.EXTRA_START_CROP, startCrop),
     )
 }
 

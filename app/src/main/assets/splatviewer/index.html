@@ -8,13 +8,16 @@
   html, body { margin: 0; padding: 0; width: 100%; height: 100vh; overflow: hidden; background: #05070c; color: #e6edf3; font-family: sans-serif; -webkit-user-select: none; user-select: none; }
   body { position: relative; }
   #view { position: fixed; top: 0; left: 0; width: 100%; height: 100%; touch-action: none; }
+  #crop-canvas { position: fixed; top: 0; left: 0; width: 100%; height: 100%; z-index: 1; pointer-events: none; display: none; }
+  #crop-canvas.active { display: block; }
   #hud { z-index: 2; position: fixed; left: 12px; right: 12px; top: 10px; display: flex; align-items: center; gap: 8px; pointer-events: none; }
   #title { font-size: 13px; opacity: .85; text-shadow: 0 1px 2px #000; flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .hud-button { pointer-events: auto; font-size: 13px; line-height: 1; padding: 8px 11px; border-radius: 999px; border: 1px solid #2b3a4a; background: #0c141d; color: #cfe3f7; }
-  #status { z-index: 2; position: fixed; left: 0; right: 0; bottom: 46px; text-align: center; font-size: 13px; opacity: .9; text-shadow: 0 1px 3px #000; }
+  .hud-button.active { background: #134e4a; border-color: #2dd4bf; color: #ccfbf1; }
+  #status { z-index: 2; position: fixed; left: 0; right: 0; bottom: 46px; text-align: center; font-size: 13px; opacity: .9; text-shadow: 0 1px 3px #000; pointer-events: none; }
   #status.error { color: #ff8a80; }
-  #hint { z-index: 2; position: fixed; left: 0; right: 0; bottom: 16px; text-align: center; font-size: 11px; opacity: .55; }
-  #panel { position: fixed; top: 58px; right: 10px; bottom: 18px; width: min(340px, calc(100% - 20px)); overflow-y: auto; overscroll-behavior: contain; z-index: 3; background: rgba(10, 16, 24, .96); border: 1px solid #24313f; border-radius: 14px; box-shadow: 0 8px 30px rgba(0,0,0,.55); padding: 10px 12px 14px; display: none; }
+  #hint { z-index: 2; position: fixed; left: 0; right: 0; bottom: 16px; text-align: center; font-size: 11px; opacity: .55; pointer-events: none; }
+  #panel { position: fixed; top: 58px; right: 10px; bottom: 18px; width: min(340px, calc(100% - 20px)); overflow-y: auto; overscroll-behavior: contain; z-index: 4; background: rgba(10, 16, 24, .96); border: 1px solid #24313f; border-radius: 14px; box-shadow: 0 8px 30px rgba(0,0,0,.55); padding: 10px 12px 14px; display: none; }
   #panel.open { display: block; }
   .panel-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding-bottom: 8px; }
   .panel-head strong { font-size: 14px; }
@@ -27,18 +30,59 @@
   .row select { background: #0e1720; color: #e6edf3; border: 1px solid #24313f; border-radius: 8px; padding: 4px 6px; font-size: 12px; }
   .row input[type=checkbox] { width: 18px; height: 18px; accent-color: #58c4bb; }
   .value { font-size: 11px; color: #8fa3b8; min-width: 34px; text-align: right; }
+
+  /* 3D Box Crop bottom drawer */
+  #crop-bar { z-index: 3; position: fixed; left: 10px; right: 10px; bottom: 10px; max-width: 520px; margin: 0 auto; background: rgba(10, 16, 24, .94); border: 1px solid #26384a; border-radius: 14px; box-shadow: 0 8px 28px rgba(0,0,0,.6); padding: 10px 12px; display: none; }
+  #crop-bar.open { display: block; }
+  .crop-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 6px; }
+  #crop-stats { font-size: 12px; color: #99f6e4; font-weight: 600; flex: 1; }
+  #crop-stats.empty { color: #fca5a5; }
+  .crop-tabs { display: flex; gap: 6px; margin-bottom: 6px; }
+  .crop-tab { flex: 1; font-size: 12px; padding: 6px 8px; border-radius: 8px; border: 1px solid #243445; background: #0e1722; color: #9fb3c8; text-align: center; }
+  .crop-tab.active { background: #14373c; border-color: #2dd4bf; color: #e6fffa; font-weight: 600; }
+  #crop-sliders { max-height: 155px; overflow-y: auto; margin-bottom: 6px; }
+  #crop-sliders.collapsed { display: none; }
+  .crop-row { display: flex; align-items: center; gap: 8px; padding: 3px 0; font-size: 12px; }
+  .crop-row label { width: 52px; color: #cbd5e1; font-weight: 600; }
+  .crop-row input[type=range] { flex: 1; accent-color: #2dd4bf; }
+  .crop-row span { width: 42px; text-align: right; font-size: 11px; color: #94a3b8; }
+  .crop-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+  .crop-btn { flex: 1; min-width: 72px; font-size: 12px; font-weight: 600; padding: 8px 8px; border-radius: 9px; border: 1px solid #2b3a4a; background: #0f1a26; color: #dbeafe; }
+  .crop-btn.primary { background: #0f766e; border-color: #2dd4bf; color: #f0fdfa; }
+  .crop-btn.warn { background: #451a1a; border-color: #f87171; color: #fee2e2; }
+  .crop-btn:disabled { opacity: .45; }
 </style>
 </head>
 <body>
 <div id="view"></div>
+<canvas id="crop-canvas"></canvas>
 <div id="hud">
   <div id="title"></div>
+  <button id="crop-btn" class="hud-button" style="display:none">Crop</button>
   <button id="settings" class="hud-button" aria-label="Viewer settings">Settings</button>
   <button id="fit" class="hud-button">Reset</button>
 </div>
 <div id="panel">
   <div class="panel-head"><strong>Viewer settings</strong><button id="panel-close" class="panel-close" aria-label="Close settings">&times;</button></div>
   <div class="panel-body"></div>
+</div>
+<div id="crop-bar">
+  <div class="crop-top">
+    <div id="crop-stats">Drag colored face handles or sliders</div>
+    <button id="crop-collapse" class="hud-button" style="padding:5px 9px;font-size:11px">Sliders ▾</button>
+  </div>
+  <div class="crop-tabs">
+    <button class="crop-tab active" data-tab="size">Size</button>
+    <button class="crop-tab" data-tab="move">Move</button>
+    <button class="crop-tab" data-tab="tilt">Tilt</button>
+  </div>
+  <div id="crop-sliders"></div>
+  <div class="crop-actions">
+    <button id="crop-invert" class="crop-btn">Keep Inside</button>
+    <button id="crop-reset" class="crop-btn">Reset Box</button>
+    <button id="crop-save-copy" class="crop-btn primary">Save Copy</button>
+    <button id="crop-overwrite" class="crop-btn warn">Overwrite</button>
+  </div>
 </div>
 <div id="status">Starting…</div>
 <div id="hint">drag to orbit 360° · pinch to zoom · two-finger drag to pan &amp; twist · double-tap to reset</div>

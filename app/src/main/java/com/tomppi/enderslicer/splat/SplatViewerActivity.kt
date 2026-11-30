@@ -28,6 +28,9 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color as ComposeColor
@@ -35,22 +38,27 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.view.doOnLayout
 import androidx.webkit.WebViewAssetLoader
 import com.tomppi.enderslicer.ui.EnderSlicerDimens
+import org.json.JSONObject
 import java.io.File
 import java.io.FileInputStream
+import java.util.Locale
 
 /**
- * A trained Gaussian-splat scene, rendered by the vendored Aholo viewer.
- *
- * The page is an offline asset served by WebViewAssetLoader at the app's own https origin,
- * so the scene's bytes never leave the phone and the WebView gets a secure context for WebGL.
- * The model itself is served from app storage under /splats/, one file per scene; the page
- * reads its query string, fetches that URL and hands the bytes to the Aholo loader.
- *
- * The renderer is a WebGL2 page rather than a native pipeline on purpose: the Aholo viewer is
- * MIT, already ships as a browser package, and the app already embeds web workspaces this way
- * (ScanRuler). Nothing here touches the plate or the slicing engine.
+ * A trained Gaussian-splat or point-cloud scene, rendered by the vendored Aholo viewer,
+ * with a built-in interactive 3D Bounding-Box Crop Editor for `.splat` and `.ply` files.
  */
 class SplatViewerActivity : ComponentActivity() {
+
+    private data class PreparedView(
+        val viewFile: File,
+        val transform: SplatPlyCropper.PreviewTransform,
+    )
+
+    @Volatile private var currentSourceFile: File? = null
+    @Volatile private var currentViewFile: File? = null
+    @Volatile private var currentTransform: SplatPlyCropper.PreviewTransform = SplatPlyCropper.PreviewTransform.IDENTITY
+    private var activeWebView: WebView? = null
+    private var headerTitle by mutableStateOf("")
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -71,22 +79,35 @@ class SplatViewerActivity : ComponentActivity() {
             finish()
             return
         }
-        val title = intent.getStringExtra(EXTRA_TITLE) ?: SplatLibrary.titleOf(file)
-        val viewFile = if (file.extension.lowercase() == "ply" && !SplatLibrary.isGaussianSplat(file)) {
-            convertPointCloudPlyToSplat(file) ?: file
-        } else {
-            file
-        }
+        val initialTitle = intent.getStringExtra(EXTRA_TITLE) ?: SplatLibrary.titleOf(file)
+        val startCrop = intent.getBooleanExtra(EXTRA_START_CROP, false)
+        headerTitle = initialTitle
+        currentSourceFile = file
+        val prepared = prepareViewFile(file)
+        currentViewFile = prepared.viewFile
+        currentTransform = prepared.transform
 
         setContent {
             MaterialTheme(colorScheme = darkColorScheme()) {
-                SplatViewerScreen(title = title, file = viewFile, onClose = { finish() })
+                SplatViewerScreen(
+                    title = headerTitle,
+                    startCrop = startCrop,
+                    onClose = { finish() },
+                )
             }
         }
     }
 
+    private fun prepareViewFile(file: File): PreparedView {
+        if (file.extension.lowercase() == "ply" && !SplatLibrary.isGaussianSplat(file)) {
+            val conv = convertPointCloudPlyToSplat(file)
+            if (conv != null) return conv
+        }
+        return PreparedView(file, SplatPlyCropper.PreviewTransform.IDENTITY)
+    }
+
     @Composable
-    private fun SplatViewerScreen(title: String, file: File, onClose: () -> Unit) {
+    private fun SplatViewerScreen(title: String, startCrop: Boolean, onClose: () -> Unit) {
         Column(
             modifier = Modifier
                 .fillMaxSize()
@@ -111,7 +132,7 @@ class SplatViewerActivity : ComponentActivity() {
                 TextButton(onClick = onClose) { Text("Close") }
             }
             AndroidView(
-                factory = { context -> splatWebView(context, file, title) },
+                factory = { context -> splatWebView(context, title, startCrop) },
                 modifier = Modifier
                     .fillMaxWidth()
                     .weight(1f),
@@ -119,7 +140,16 @@ class SplatViewerActivity : ComponentActivity() {
         }
     }
 
-    private fun splatWebView(context: android.content.Context, file: File, displayTitle: String): WebView {
+    private fun viewerUrl(viewFile: File, displayTitle: String, startCrop: Boolean): String {
+        val cropParam = if (startCrop) "&crop=1" else ""
+        return "https://" + WebViewAssetLoader.DEFAULT_DOMAIN + "/assets/splatviewer/index.html" +
+            "?splat=/splats/" + android.net.Uri.encode(viewFile.name) +
+            "&name=" + android.net.Uri.encode(displayTitle) +
+            cropParam +
+            "&v=" + System.currentTimeMillis()
+    }
+
+    private fun splatWebView(context: android.content.Context, displayTitle: String, startCrop: Boolean): WebView {
         val assets = WebViewAssetLoader.AssetsPathHandler(this)
         val loader = WebViewAssetLoader.Builder()
             .addPathHandler("/assets/", WebViewAssetLoader.PathHandler { path ->
@@ -128,11 +158,13 @@ class SplatViewerActivity : ComponentActivity() {
                 WebResourceResponse(mime, response.encoding ?: "utf-8", response.data)
             })
             .addPathHandler("/splats/", WebViewAssetLoader.PathHandler { path ->
-                val target = if (path == file.name) file else File(SplatLibrary.directory(this), path)
-                splatResponse(target, file.parentFile ?: SplatLibrary.directory(this))
+                val vf = currentViewFile
+                val target = if (vf != null && path == vf.name) vf else File(SplatLibrary.directory(this), path)
+                splatResponse(target, vf?.parentFile ?: SplatLibrary.directory(this))
             })
             .build()
         return WebView(context).apply {
+            activeWebView = this
             settings.javaScriptEnabled = true
             settings.domStorageEnabled = true
             settings.allowFileAccess = false
@@ -140,16 +172,17 @@ class SplatViewerActivity : ComponentActivity() {
             settings.mediaPlaybackRequiresUserGesture = false
             settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
             settings.setSupportMultipleWindows(false)
-            // Every byte the page loads is an APK asset or an app file; nothing here is a
-            // network resource, so a stale WebView cache is only ever a stale build.
             settings.cacheMode = WebSettings.LOAD_NO_CACHE
             addJavascriptInterface(object {
                 @android.webkit.JavascriptInterface
                 fun log(message: String) { Log.i(TAG, "page: " + message) }
+
+                @android.webkit.JavascriptInterface
+                fun applyCrop(payloadJson: String) {
+                    handleApplyCrop(payloadJson)
+                }
             }, "SplatHost")
             webChromeClient = object : WebChromeClient() {
-                // The page reports what it is doing on its own canvas; console lines are what
-                // tells a developer why a model did not appear.
                 override fun onConsoleMessage(message: ConsoleMessage): Boolean {
                     Log.i(TAG, message.message() + " (" + message.sourceId() + ":" + message.lineNumber() + ")")
                     return true
@@ -166,18 +199,64 @@ class SplatViewerActivity : ComponentActivity() {
                     request: WebResourceRequest,
                 ): Boolean = request.url.host != WebViewAssetLoader.DEFAULT_DOMAIN
             }
-            // The page sizes its canvas from the container's layout at load time, so it is
-            // loaded only once the WebView has a real height: loading it during composition
-            // gave the renderer a 0-pixel viewport and a black frame forever.
             doOnLayout { view ->
                 Log.i(TAG, "webview laid out " + view.width + "x" + view.height)
-                loadUrl(
-                    "https://" + WebViewAssetLoader.DEFAULT_DOMAIN + "/assets/splatviewer/index.html" +
-                        "?splat=/splats/" + android.net.Uri.encode(file.name) +
-                        "&name=" + android.net.Uri.encode(displayTitle),
-                )
+                val vf = currentViewFile ?: return@doOnLayout
+                loadUrl(viewerUrl(vf, displayTitle, startCrop))
             }
         }
+    }
+
+    private fun handleApplyCrop(payloadJson: String) {
+        val src = currentSourceFile ?: return
+        val xform = currentTransform
+        Thread {
+            val outcome = runCatching {
+                val j = JSONObject(payloadJson)
+                val box = SplatPlyCropper.CropBox(
+                    cx = j.getDouble("cx"),
+                    cy = j.getDouble("cy"),
+                    cz = j.getDouble("cz"),
+                    hx = j.getDouble("hx"),
+                    hy = j.getDouble("hy"),
+                    hz = j.getDouble("hz"),
+                    rxDeg = j.optDouble("rxDeg", 0.0),
+                    ryDeg = j.optDouble("ryDeg", 0.0),
+                    rzDeg = j.optDouble("rzDeg", 0.0),
+                    invert = j.optBoolean("invert", false),
+                )
+                val overwrite = j.optBoolean("overwrite", false)
+                val target = if (overwrite) src else SplatPlyCropper.nextCroppedFile(src)
+                val res = SplatPlyCropper.crop(src, target, box, xform)
+                val nextPrepared = prepareViewFile(target)
+                Triple(res, target, nextPrepared)
+            }
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                outcome.onSuccess { (res, target, nextPrepared) ->
+                    currentSourceFile = target
+                    currentViewFile = nextPrepared.viewFile
+                    currentTransform = nextPrepared.transform
+                    val newTitle = SplatLibrary.titleOf(target)
+                    headerTitle = newTitle
+                    setResult(RESULT_OK)
+                    val faceNote = if (res.originalFaces > 0) " · ${res.keptFaces} faces" else ""
+                    val msg = String.format(
+                        Locale.US,
+                        "Saved %s: %,d / %,d pts kept%s",
+                        target.name, res.keptCount, res.originalCount, faceNote,
+                    )
+                    Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
+                    activeWebView?.loadUrl(viewerUrl(nextPrepared.viewFile, newTitle, startCrop = false))
+                }.onFailure { err ->
+                    Log.w(TAG, "crop failed", err)
+                    val msg = err.message ?: err.javaClass.simpleName
+                    Toast.makeText(this, "Crop failed: $msg", Toast.LENGTH_LONG).show()
+                    val quoted = JSONObject.quote(msg)
+                    activeWebView?.evaluateJavascript("window.__onCropDone && window.__onCropDone(false, $quoted);", null)
+                }
+            }
+        }.start()
     }
 
     /** The response for one scene file, or null when the name points outside the allowed folder. */
@@ -203,13 +282,25 @@ class SplatViewerActivity : ComponentActivity() {
 
     /**
      * Converts a plain XYZ(+RGB) point-cloud PLY into a cached 32-byte `.splat` so Aholo renders
-     * laser/mesh PLYs with the exact same 360-degree viewer as trained 3DGS scenes.
+     * laser/mesh PLYs with the exact same 360-degree viewer as trained 3DGS scenes, and returns
+     * the exact [SplatPlyCropper.PreviewTransform] so 3D box crops map losslessly back to raw PLY coords.
      */
-    private fun convertPointCloudPlyToSplat(ply: File): File? = runCatching {
+    private fun convertPointCloudPlyToSplat(ply: File): PreparedView? = runCatching {
         val outDir = File(cacheDir, "aholo-ply").apply { mkdirs() }
         val key = "${ply.absolutePath.hashCode().toUInt()}_${ply.length()}_${ply.lastModified()}"
         val out = File(outDir, "$key.splat")
-        if (out.isFile && out.length() >= 32L) return@runCatching out
+        val xformFile = File(outDir, "$key.xform")
+        if (out.isFile && out.length() >= 32L && xformFile.isFile) {
+            val parts = xformFile.readText().trim().split(",")
+            if (parts.size == 3) {
+                val ox = parts[0].toDoubleOrNull()
+                val oy = parts[1].toDoubleOrNull()
+                val oz = parts[2].toDoubleOrNull()
+                if (ox != null && oy != null && oz != null) {
+                    return@runCatching PreparedView(out, SplatPlyCropper.PreviewTransform(ox, oy, oz, swapFlipYz = true))
+                }
+            }
+        }
 
         val data = ply.readBytes()
         val endMarker = "end_header".toByteArray(Charsets.US_ASCII)
@@ -350,7 +441,6 @@ class SplatViewerActivity : ComponentActivity() {
         val cy = (minY + maxY) * 0.5f
         val cz = (minZ + maxZ) * 0.5f
         val span = maxOf(maxX - minX, maxY - minY, maxZ - minZ).coerceAtLeast(1e-3f)
-        // Adaptive splat radius proportional to cloud extent / sqrt(point density).
         val ptScale = (span / kotlin.math.sqrt(n.toFloat()).coerceAtLeast(20f) * 0.85f)
             .coerceIn(span * 0.0008f, span * 0.015f)
 
@@ -366,7 +456,8 @@ class SplatViewerActivity : ComponentActivity() {
         val tmp = File(outDir, "$key.part")
         tmp.writeBytes(buf.array())
         tmp.renameTo(out)
-        out
+        xformFile.writeText(String.format(Locale.US, "%.8f,%.8f,%.8f", cx.toDouble(), cy.toDouble(), cz.toDouble()))
+        PreparedView(out, SplatPlyCropper.PreviewTransform(cx.toDouble(), cy.toDouble(), cz.toDouble(), swapFlipYz = true))
     }.onFailure { Log.w(TAG, "PLY -> .splat conversion failed for ${ply.name}", it) }.getOrNull()
 
     private fun textAssetMime(path: String): String? = when (path.substringAfterLast('.', "").lowercase()) {
@@ -382,5 +473,6 @@ class SplatViewerActivity : ComponentActivity() {
         const val EXTRA_FILE = "splat_file"
         const val EXTRA_PATH = "splat_path"
         const val EXTRA_TITLE = "splat_title"
+        const val EXTRA_START_CROP = "splat_start_crop"
     }
 }

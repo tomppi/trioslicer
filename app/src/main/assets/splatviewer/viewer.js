@@ -76,6 +76,7 @@ function boundsOfPly(buffer) {
     const xs = [];
     const ys = [];
     const zs = [];
+    const samplePts = [];
     for (let i = 0; i < count; i += step) {
         const base = offset + i * stride;
         if (base + stride > buffer.byteLength) break;
@@ -84,6 +85,7 @@ function boundsOfPly(buffer) {
         const z = view.getFloat32(base + iz * 4, true);
         if (!isFinite(x) || !isFinite(y) || !isFinite(z)) continue;
         xs.push(x); ys.push(y); zs.push(z);
+        samplePts.push(x, y, z);
     }
     const n = xs.length;
     if (n === 0) return null;
@@ -104,6 +106,12 @@ function boundsOfPly(buffer) {
     }
     return {
         cx: (minX + maxX) / 2, cy: (minY + maxY) / 2, cz: (minZ + maxZ) / 2,
+        minX, maxX, minY, maxY, minZ, maxZ,
+        fullMinX: xs[0], fullMaxX: xs[n - 1],
+        fullMinY: ys[0], fullMaxY: ys[n - 1],
+        fullMinZ: zs[0], fullMaxZ: zs[n - 1],
+        totalCount: count,
+        samplePts: new Float32Array(samplePts),
         radius: Math.max(1e-4, Math.max(maxX - minX, maxY - minY, maxZ - minZ) / 2),
     };
 }
@@ -118,6 +126,7 @@ function boundsOfSplat(buffer) {
     const xs = [];
     const ys = [];
     const zs = [];
+    const samplePts = [];
     for (let i = 0; i < count; i += step) {
         const base = i * 32;
         const x = view.getFloat32(base, true);
@@ -125,6 +134,7 @@ function boundsOfSplat(buffer) {
         const z = view.getFloat32(base + 8, true);
         if (!isFinite(x) || !isFinite(y) || !isFinite(z)) continue;
         xs.push(x); ys.push(y); zs.push(z);
+        samplePts.push(x, y, z);
     }
     const n = xs.length;
     if (n === 0) return null;
@@ -143,6 +153,12 @@ function boundsOfSplat(buffer) {
     }
     return {
         cx: (minX + maxX) / 2, cy: (minY + maxY) / 2, cz: (minZ + maxZ) / 2,
+        minX, maxX, minY, maxY, minZ, maxZ,
+        fullMinX: xs[0], fullMaxX: xs[n - 1],
+        fullMinY: ys[0], fullMaxY: ys[n - 1],
+        fullMinZ: zs[0], fullMaxZ: zs[n - 1],
+        totalCount: count,
+        samplePts: new Float32Array(samplePts),
         radius: Math.max(1e-4, Math.max(maxX - minX, maxY - minY, maxZ - minZ) / 2),
     };
 }
@@ -699,6 +715,493 @@ function buildSettingsPanel(viewer, rig) {
     panelBody.appendChild(resetLine);
 }
 
+// ------------------------------------------------------------- 3D crop box ---
+
+const BOX_EDGES = [
+    [0, 1], [1, 2], [2, 3], [3, 0], // -Z face
+    [4, 5], [5, 6], [6, 7], [7, 4], // +Z face
+    [0, 4], [1, 5], [2, 6], [3, 7], // pillars
+];
+
+const BOX_CORNERS_UNIT = [
+    [-1, -1, -1], [1, -1, -1], [1, 1, -1], [-1, 1, -1],
+    [-1, -1,  1], [1, -1,  1], [1, 1,  1], [-1, 1,  1],
+];
+
+const FACE_HANDLES = [
+    { id: '+X', axis: 0, sign:  1, color: '#ef4444', quad: [1, 2, 6, 5] },
+    { id: '-X', axis: 0, sign: -1, color: '#f87171', quad: [0, 4, 7, 3] },
+    { id: '+Y', axis: 1, sign:  1, color: '#22c55e', quad: [3, 2, 6, 7] },
+    { id: '-Y', axis: 1, sign: -1, color: '#4ade80', quad: [0, 1, 5, 4] },
+    { id: '+Z', axis: 2, sign:  1, color: '#3b82f6', quad: [4, 5, 6, 7] },
+    { id: '-Z', axis: 2, sign: -1, color: '#60a5fa', quad: [0, 1, 2, 3] },
+];
+
+/** Matches SplatPlyCropper.CropBox exact Euler R = Rz * Ry * Rx matrix. */
+function eulerMat3(rxDeg, ryDeg, rzDeg) {
+    const rx = rxDeg * Math.PI / 180;
+    const ry = ryDeg * Math.PI / 180;
+    const rz = rzDeg * Math.PI / 180;
+    const cx = Math.cos(rx), sx = Math.sin(rx);
+    const cy = Math.cos(ry), sy = Math.sin(ry);
+    const cz = Math.cos(rz), sz = Math.sin(rz);
+    return [
+        cz * cy, cz * sy * sx - sz * cx, cz * sy * cx + sz * sx,
+        sz * cy, sz * sy * sx + cz * cx, sz * sy * cx - cz * sx,
+        -sy,     cy * sx,                cy * cx,
+    ];
+}
+
+class CropBoxController {
+    constructor(rig, container, bounds) {
+        this.rig = rig;
+        this.container = container;
+        this.bounds = bounds;
+        this.canvas = document.getElementById('crop-canvas');
+        this.ctx = this.canvas.getContext('2d');
+        this.barEl = document.getElementById('crop-bar');
+        this.btnEl = document.getElementById('crop-btn');
+        this.statsEl = document.getElementById('crop-stats');
+        this.slidersEl = document.getElementById('crop-sliders');
+        this.collapseEl = document.getElementById('crop-collapse');
+        this.invertEl = document.getElementById('crop-invert');
+        this.resetEl = document.getElementById('crop-reset');
+        this.saveCopyEl = document.getElementById('crop-save-copy');
+        this.overwriteEl = document.getElementById('crop-overwrite');
+        this.hintEl = document.getElementById('hint');
+
+        this.active = false;
+        this.saving = false;
+        this.tab = 'size';
+        this.collapsed = false;
+        this.drag = null;
+        this.lastHandles = [];
+        this.lastCenterHandle = null;
+        this.lastKeptRatio = 1;
+
+        this.span = Math.max(1e-3, (bounds && bounds.radius ? bounds.radius : 1) * 2);
+        this.box = this.defaultBox();
+
+        this.btnEl.style.display = 'inline-block';
+        this.bindUi();
+        this.bindPointer();
+        this.buildSliders();
+        this.updateStats();
+    }
+
+    defaultBox() {
+        const b = this.bounds;
+        if (b && isFinite(b.minX) && isFinite(b.maxX)) {
+            const minHalf = Math.max(1e-4, b.radius * 0.04);
+            return {
+                cx: b.cx, cy: b.cy, cz: b.cz,
+                hx: Math.max(minHalf, (b.maxX - b.minX) * 0.48),
+                hy: Math.max(minHalf, (b.maxY - b.minY) * 0.48),
+                hz: Math.max(minHalf, (b.maxZ - b.minZ) * 0.48),
+                rxDeg: 0, ryDeg: 0, rzDeg: 0,
+                invert: false,
+            };
+        }
+        const h = this.span * 0.45;
+        return { cx: 0, cy: 0, cz: 0, hx: h, hy: h, hz: h, rxDeg: 0, ryDeg: 0, rzDeg: 0, invert: false };
+    }
+
+    setActive(on) {
+        this.active = !!on;
+        this.canvas.classList.toggle('active', this.active);
+        this.barEl.classList.toggle('open', this.active);
+        this.btnEl.classList.toggle('active', this.active);
+        if (this.hintEl) this.hintEl.style.display = this.active ? 'none' : '';
+        if (this.active) {
+            panelEl.classList.remove('open');
+            this.updateStats();
+            this.draw();
+        }
+    }
+
+    bindUi() {
+        this.btnEl.addEventListener('click', () => this.setActive(!this.active));
+        this.collapseEl.addEventListener('click', () => {
+            this.collapsed = !this.collapsed;
+            this.slidersEl.classList.toggle('collapsed', this.collapsed);
+            this.collapseEl.textContent = this.collapsed ? 'Sliders ▸' : 'Sliders ▾';
+        });
+        this.barEl.querySelectorAll('.crop-tab').forEach((tabBtn) => {
+            tabBtn.addEventListener('click', () => {
+                this.tab = tabBtn.dataset.tab;
+                this.barEl.querySelectorAll('.crop-tab').forEach((b) => b.classList.toggle('active', b === tabBtn));
+                if (this.collapsed) {
+                    this.collapsed = false;
+                    this.slidersEl.classList.remove('collapsed');
+                    this.collapseEl.textContent = 'Sliders ▾';
+                }
+                this.buildSliders();
+            });
+        });
+        this.invertEl.addEventListener('click', () => {
+            this.box.invert = !this.box.invert;
+            this.invertEl.textContent = this.box.invert ? 'Delete Inside' : 'Keep Inside';
+            this.invertEl.classList.toggle('warn', this.box.invert);
+            this.updateStats();
+            this.draw();
+        });
+        this.resetEl.addEventListener('click', () => {
+            this.box = this.defaultBox();
+            this.invertEl.textContent = 'Keep Inside';
+            this.invertEl.classList.remove('warn');
+            this.buildSliders();
+            this.updateStats();
+            this.draw();
+        });
+        this.saveCopyEl.addEventListener('click', () => this.submitCrop(false));
+        this.overwriteEl.addEventListener('click', () => this.submitCrop(true));
+
+        window.__onCropDone = (ok, message) => {
+            this.saving = false;
+            this.saveCopyEl.disabled = false;
+            this.overwriteEl.disabled = false;
+            if (ok) {
+                statusEl.classList.remove('error');
+                statusEl.textContent = message || 'Saved cropped file';
+            } else {
+                statusEl.classList.add('error');
+                statusEl.textContent = message || 'Crop failed';
+            }
+        };
+    }
+
+    submitCrop(overwrite) {
+        if (this.saving) return;
+        if (!host || typeof host.applyCrop !== 'function') {
+            fail('Crop saving is only available inside the app.');
+            return;
+        }
+        this.saving = true;
+        this.saveCopyEl.disabled = true;
+        this.overwriteEl.disabled = true;
+        statusEl.classList.remove('error');
+        statusEl.textContent = overwrite ? 'Cropping and overwriting…' : 'Saving cropped copy…';
+        try {
+            host.applyCrop(JSON.stringify({
+                cx: this.box.cx, cy: this.box.cy, cz: this.box.cz,
+                hx: this.box.hx, hy: this.box.hy, hz: this.box.hz,
+                rxDeg: this.box.rxDeg, ryDeg: this.box.ryDeg, rzDeg: this.box.rzDeg,
+                invert: this.box.invert,
+                overwrite: !!overwrite,
+            }));
+        } catch (e) {
+            window.__onCropDone(false, 'Crop bridge error: ' + e);
+        }
+    }
+
+    buildSliders() {
+        this.slidersEl.innerHTML = '';
+        const b = this.bounds;
+        const r = Math.max(1e-3, b && b.radius ? b.radius : this.span * 0.5);
+        const baseCx = b ? b.cx : 0, baseCy = b ? b.cy : 0, baseCz = b ? b.cz : 0;
+        const stepPos = r * 0.01;
+        const addSlider = (label, min, max, step, val, fmt, onVal) => {
+            const row = document.createElement('div');
+            row.className = 'crop-row';
+            const lab = document.createElement('label');
+            lab.textContent = label;
+            const inp = document.createElement('input');
+            inp.type = 'range';
+            inp.min = String(min);
+            inp.max = String(max);
+            inp.step = String(step);
+            inp.value = String(val);
+            const out = document.createElement('span');
+            out.textContent = fmt(val);
+            inp.addEventListener('input', () => {
+                const v = Number(inp.value);
+                out.textContent = fmt(v);
+                onVal(v);
+                this.updateStats();
+                this.draw();
+            });
+            row.append(lab, inp, out);
+            this.slidersEl.appendChild(row);
+        };
+        const pct = (v) => Math.round((v / (r * 2)) * 100) + '%';
+        const rel = (v, c0) => ((v - c0) >= 0 ? '+' : '') + Math.round(((v - c0) / r) * 100) + '%';
+        if (this.tab === 'size') {
+            addSlider('Width X', r * 0.04, r * 2.5, stepPos, this.box.hx, pct, (v) => { this.box.hx = v; });
+            addSlider('Height Y', r * 0.04, r * 2.5, stepPos, this.box.hy, pct, (v) => { this.box.hy = v; });
+            addSlider('Depth Z', r * 0.04, r * 2.5, stepPos, this.box.hz, pct, (v) => { this.box.hz = v; });
+        } else if (this.tab === 'move') {
+            addSlider('Move X', baseCx - r * 1.5, baseCx + r * 1.5, stepPos, this.box.cx, (v) => rel(v, baseCx), (v) => { this.box.cx = v; });
+            addSlider('Move Y', baseCy - r * 1.5, baseCy + r * 1.5, stepPos, this.box.cy, (v) => rel(v, baseCy), (v) => { this.box.cy = v; });
+            addSlider('Move Z', baseCz - r * 1.5, baseCz + r * 1.5, stepPos, this.box.cz, (v) => rel(v, baseCz), (v) => { this.box.cz = v; });
+        } else {
+            const deg = (v) => Math.round(v) + '°';
+            addSlider('Tilt X', -45, 45, 1, this.box.rxDeg, deg, (v) => { this.box.rxDeg = v; });
+            addSlider('Yaw Y', -90, 90, 1, this.box.ryDeg, deg, (v) => { this.box.ryDeg = v; });
+            addSlider('Roll Z', -45, 45, 1, this.box.rzDeg, deg, (v) => { this.box.rzDeg = v; });
+        }
+    }
+
+    updateStats() {
+        const b = this.bounds;
+        const pts = b && b.samplePts;
+        if (!pts || pts.length < 3) {
+            this.statsEl.textContent = 'Drag colored face handles or sliders';
+            return;
+        }
+        const m = eulerMat3(this.box.rxDeg, this.box.ryDeg, this.box.rzDeg);
+        const { cx, cy, cz, hx, hy, hz, invert } = this.box;
+        const sampleCount = pts.length / 3;
+        let kept = 0;
+        for (let i = 0; i < pts.length; i += 3) {
+            const dx = pts[i] - cx, dy = pts[i + 1] - cy, dz = pts[i + 2] - cz;
+            const lx = m[0] * dx + m[3] * dy + m[6] * dz;
+            const ly = m[1] * dx + m[4] * dy + m[7] * dz;
+            const lz = m[2] * dx + m[5] * dy + m[8] * dz;
+            const inside = Math.abs(lx) <= hx && Math.abs(ly) <= hy && Math.abs(lz) <= hz;
+            if (invert ? !inside : inside) kept++;
+        }
+        const ratio = kept / sampleCount;
+        this.lastKeptRatio = ratio;
+        const pct = Math.round(ratio * 100);
+        const estKept = Math.round((b.totalCount || sampleCount) * ratio);
+        const total = b.totalCount || sampleCount;
+        const modeTxt = invert ? 'outside box' : 'inside box';
+        this.statsEl.textContent = `Keeping ~${estKept.toLocaleString()} / ${total.toLocaleString()} (${pct}% ${modeTxt})`;
+        this.statsEl.classList.toggle('empty', kept === 0);
+    }
+
+    cameraBasis() {
+        const q = this.rig.q;
+        const right = qRotateVec(q, 1, 0, 0);
+        const up = qRotateVec(q, 0, 1, 0);
+        const back = qRotateVec(q, 0, 0, 1);
+        const cam = [
+            this.rig.target.x + back[0] * this.rig.distance,
+            this.rig.target.y + back[1] * this.rig.distance,
+            this.rig.target.z + back[2] * this.rig.distance,
+        ];
+        const w = this.container.clientWidth || window.innerWidth;
+        const h = this.container.clientHeight || window.innerHeight;
+        const fov = (this.rig.camera.fov || 60) * Math.PI / 180;
+        const f = (h * 0.5) / Math.tan(fov * 0.5);
+        return { right, up, back, cam, w, h, f };
+    }
+
+    project(pt, cb) {
+        const dx = pt[0] - cb.cam[0];
+        const dy = pt[1] - cb.cam[1];
+        const dz = pt[2] - cb.cam[2];
+        const vx = dx * cb.right[0] + dy * cb.right[1] + dz * cb.right[2];
+        const vy = dx * cb.up[0] + dy * cb.up[1] + dz * cb.up[2];
+        const vz = -(dx * cb.back[0] + dy * cb.back[1] + dz * cb.back[2]);
+        if (vz <= 1e-4) return null;
+        return {
+            x: cb.w * 0.5 + (vx / vz) * cb.f,
+            y: cb.h * 0.5 - (vy / vz) * cb.f,
+            z: vz,
+        };
+    }
+
+    bindPointer() {
+        // Capture phase on #view so dragging a 3D face handle owns the touch before OrbitRig,
+        // while any miss falls straight through to normal 360-degree camera orbit.
+        const el = this.container;
+        el.addEventListener('pointerdown', (e) => {
+            if (!this.active || !e.isPrimary) return;
+            const x = e.clientX, y = e.clientY;
+            let best = null;
+            let bestD = 34; // generous 34 px touch radius on mobile
+            for (const h of this.lastHandles) {
+                const d = Math.hypot(x - h.sx, y - h.sy);
+                if (d < bestD) { bestD = d; best = { kind: 'face', handle: h }; }
+            }
+            if (!best && this.lastCenterHandle) {
+                const d = Math.hypot(x - this.lastCenterHandle.sx, y - this.lastCenterHandle.sy);
+                if (d < 30) best = { kind: 'center', handle: this.lastCenterHandle };
+            }
+            if (!best) return;
+            e.stopPropagation();
+            e.preventDefault();
+            el.setPointerCapture(e.pointerId);
+            this.drag = {
+                pointerId: e.pointerId,
+                kind: best.kind,
+                handle: best.handle,
+                lastX: x,
+                lastY: y,
+            };
+            this.draw();
+        }, true);
+
+        el.addEventListener('pointermove', (e) => {
+            if (!this.drag || e.pointerId !== this.drag.pointerId) return;
+            e.stopPropagation();
+            e.preventDefault();
+            const dx = e.clientX - this.drag.lastX;
+            const dy = e.clientY - this.drag.lastY;
+            this.drag.lastX = e.clientX;
+            this.drag.lastY = e.clientY;
+
+            const cb = this.cameraBasis();
+            const m = eulerMat3(this.box.rxDeg, this.box.ryDeg, this.box.rzDeg);
+            if (this.drag.kind === 'center') {
+                const pCtr = this.project([this.box.cx, this.box.cy, this.box.cz], cb);
+                const depth = pCtr ? pCtr.z : this.rig.distance;
+                const worldPerPx = depth / Math.max(1, cb.f);
+                this.box.cx += (cb.right[0] * dx - cb.up[0] * dy) * worldPerPx;
+                this.box.cy += (cb.right[1] * dx - cb.up[1] * dy) * worldPerPx;
+                this.box.cz += (cb.right[2] * dx - cb.up[2] * dy) * worldPerPx;
+            } else {
+                const h = this.drag.handle;
+                // Column `axis` of R is the box's local unit axis in world space.
+                const ax = [m[h.axis], m[3 + h.axis], m[6 + h.axis]];
+                const normal = [ax[0] * h.sign, ax[1] * h.sign, ax[2] * h.sign];
+                const halfKey = h.axis === 0 ? 'hx' : (h.axis === 1 ? 'hy' : 'hz');
+                const facePos = [
+                    this.box.cx + normal[0] * this.box[halfKey],
+                    this.box.cy + normal[1] * this.box[halfKey],
+                    this.box.cz + normal[2] * this.box[halfKey],
+                ];
+                const step = Math.max(1e-4, this.span * 0.05);
+                const p0 = this.project(facePos, cb);
+                const p1 = this.project([
+                    facePos[0] + normal[0] * step,
+                    facePos[1] + normal[1] * step,
+                    facePos[2] + normal[2] * step,
+                ], cb);
+                if (p0 && p1) {
+                    const sdx = p1.x - p0.x, sdy = p1.y - p0.y;
+                    const lenSq = sdx * sdx + sdy * sdy;
+                    if (lenSq > 4) {
+                        // Project pointer motion onto screen-space face normal -> exact world delta!
+                        const deltaWorld = ((dx * sdx + dy * sdy) / lenSq) * step;
+                        const minHalf = Math.max(1e-4, this.span * 0.015);
+                        const nextHalf = Math.max(minHalf, this.box[halfKey] + deltaWorld * 0.5);
+                        const actualShift = (nextHalf - this.box[halfKey]) * 2.0;
+                        // Move only this face (opposite face stays anchored in place!).
+                        this.box[halfKey] = nextHalf;
+                        this.box.cx += normal[0] * actualShift * 0.5;
+                        this.box.cy += normal[1] * actualShift * 0.5;
+                        this.box.cz += normal[2] * actualShift * 0.5;
+                    }
+                }
+            }
+            this.buildSliders();
+            this.updateStats();
+            this.draw();
+        }, true);
+
+        const endDrag = (e) => {
+            if (!this.drag || e.pointerId !== this.drag.pointerId) return;
+            e.stopPropagation();
+            this.drag = null;
+            this.draw();
+        };
+        el.addEventListener('pointerup', endDrag, true);
+        el.addEventListener('pointercancel', endDrag, true);
+    }
+
+    draw() {
+        if (!this.active) return;
+        const cb = this.cameraBasis();
+        const dpr = Math.min(2, window.devicePixelRatio || 1);
+        const cw = Math.round(cb.w * dpr);
+        const ch = Math.round(cb.h * dpr);
+        if (this.canvas.width !== cw || this.canvas.height !== ch) {
+            this.canvas.width = cw;
+            this.canvas.height = ch;
+        }
+        const ctx = this.ctx;
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        ctx.clearRect(0, 0, cb.w, cb.h);
+
+        const m = eulerMat3(this.box.rxDeg, this.box.ryDeg, this.box.rzDeg);
+        const { cx, cy, cz, hx, hy, hz } = this.box;
+        const worldCorner = (ux, uy, uz) => {
+            const lx = ux * hx, ly = uy * hy, lz = uz * hz;
+            return [
+                cx + m[0] * lx + m[1] * ly + m[2] * lz,
+                cy + m[3] * lx + m[4] * ly + m[5] * lz,
+                cz + m[6] * lx + m[7] * ly + m[8] * lz,
+            ];
+        };
+        const corners = BOX_CORNERS_UNIT.map(([ux, uy, uz]) => this.project(worldCorner(ux, uy, uz), cb));
+
+        // Translucent fill on active dragged face so it's unmistakable which wall is moving.
+        if (this.drag && this.drag.kind === 'face') {
+            const q = this.drag.handle.quad;
+            if (q.every((idx) => corners[idx])) {
+                ctx.beginPath();
+                ctx.moveTo(corners[q[0]].x, corners[q[0]].y);
+                for (let i = 1; i < 4; i++) ctx.lineTo(corners[q[i]].x, corners[q[i]].y);
+                ctx.closePath();
+                ctx.fillStyle = 'rgba(45, 212, 191, 0.22)';
+                ctx.fill();
+            }
+        }
+
+        // Draw 12 edges of the oriented 3D bounding box.
+        ctx.lineWidth = 2;
+        ctx.strokeStyle = this.box.invert ? '#f87171' : '#2dd4bf';
+        ctx.beginPath();
+        for (const [a, b] of BOX_EDGES) {
+            const pa = corners[a], pb = corners[b];
+            if (!pa || !pb) continue;
+            ctx.moveTo(pa.x, pa.y);
+            ctx.lineTo(pb.x, pb.y);
+        }
+        ctx.stroke();
+
+        // Draw center move handle.
+        const pc = this.project([cx, cy, cz], cb);
+        this.lastCenterHandle = pc ? { sx: pc.x, sy: pc.y, z: pc.z } : null;
+        if (pc) {
+            ctx.beginPath();
+            ctx.arc(pc.x, pc.y, 11, 0, Math.PI * 2);
+            ctx.fillStyle = (this.drag && this.drag.kind === 'center') ? '#ffffff' : 'rgba(15, 23, 42, 0.78)';
+            ctx.fill();
+            ctx.lineWidth = 2;
+            ctx.strokeStyle = '#e2e8f0';
+            ctx.stroke();
+            ctx.beginPath();
+            ctx.moveTo(pc.x - 5, pc.y); ctx.lineTo(pc.x + 5, pc.y);
+            ctx.moveTo(pc.x, pc.y - 5); ctx.lineTo(pc.x, pc.y + 5);
+            ctx.stroke();
+        }
+
+        // Draw 6 face drag handles sorted back-to-front so front handles draw on top.
+        const projectedHandles = [];
+        for (const fh of FACE_HANDLES) {
+            const ux = fh.axis === 0 ? fh.sign : 0;
+            const uy = fh.axis === 1 ? fh.sign : 0;
+            const uz = fh.axis === 2 ? fh.sign : 0;
+            const p = this.project(worldCorner(ux, uy, uz), cb);
+            if (p) projectedHandles.push({ ...fh, sx: p.x, sy: p.y, z: p.z });
+        }
+        projectedHandles.sort((a, b) => b.z - a.z);
+        this.lastHandles = projectedHandles.slice().reverse(); // hit-test front-most first!
+
+        ctx.font = 'bold 10px sans-serif';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        for (const h of projectedHandles) {
+            const isDragging = this.drag && this.drag.kind === 'face' && this.drag.handle.id === h.id;
+            const rad = isDragging ? 17 : 13;
+            ctx.beginPath();
+            ctx.arc(h.sx, h.sy, rad, 0, Math.PI * 2);
+            ctx.fillStyle = h.color;
+            ctx.globalAlpha = isDragging ? 0.98 : 0.86;
+            ctx.fill();
+            ctx.globalAlpha = 1;
+            ctx.lineWidth = isDragging ? 2.5 : 1.5;
+            ctx.strokeStyle = '#ffffff';
+            ctx.stroke();
+            ctx.fillStyle = '#ffffff';
+            ctx.fillText(h.id, h.sx, h.sy + 0.5);
+        }
+    }
+}
+
 // ------------------------------------------------------------------- boot ---
 
 let requestRedraw = () => {};
@@ -723,7 +1226,7 @@ async function main() {
             : ext === 'splat'
                 ? boundsOfSplat(buffer)
                 : null;
-    report('bounds of ' + ext + ': ' + JSON.stringify(bounds));
+    report('bounds of ' + ext + ': ' + (bounds ? JSON.stringify({ cx: bounds.cx, cy: bounds.cy, cz: bounds.cz, radius: bounds.radius, totalCount: bounds.totalCount }) : 'null'));
 
     const data = await SplatLoader.parseSplatData(type, new Uint8Array(buffer));
     const splat = await SplatUtils.createSplat(data);
@@ -772,6 +1275,12 @@ async function main() {
     // The rig moves this camera; tell the viewer which one it is.
     viewer.setCamera(camera);
 
+    const canCrop = (ext === 'splat' || ext === 'ply') && host && typeof host.applyCrop === 'function';
+    const cropper = canCrop ? new CropBoxController(rig, container, bounds) : null;
+    if (cropper && params.get('crop') === '1') {
+        cropper.setActive(true);
+    }
+
     // Render on demand: a still scene costs no GPU time, which keeps a phone viewer cool
     // and avoids the GPU dropping a long-lived WebGL context under sustained load.
     requestRedraw = () => { needsRender = true; warmupFrames = 45; };
@@ -792,6 +1301,7 @@ async function main() {
                 needsRender = false;
                 if (warmupFrames > 0) warmupFrames--;
             }
+            if (cropper && cropper.active) cropper.draw();
             requestAnimationFrame(frame);
         } catch (e) {
             fail('Render failed: ' + (e && e.message ? e.message : e));
@@ -800,7 +1310,10 @@ async function main() {
     requestAnimationFrame(frame);
 
     document.getElementById('fit').addEventListener('click', () => rig.reset());
-    document.getElementById('settings').addEventListener('click', () => panelEl.classList.toggle('open'));
+    document.getElementById('settings').addEventListener('click', () => {
+        if (cropper && cropper.active) cropper.setActive(false);
+        panelEl.classList.toggle('open');
+    });
     document.getElementById('panel-close').addEventListener('click', () => panelEl.classList.remove('open'));
     buildSettingsPanel(viewer, rig);
 
