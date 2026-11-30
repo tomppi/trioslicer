@@ -349,10 +349,7 @@ fun EnderSlicerApp(
     var modelHintsDismissed by rememberSaveable { mutableStateOf(false) }
     var layerEventsOpen by rememberSaveable { mutableStateOf(false) }
     var meshLimitOpen by rememberSaveable { mutableStateOf(false) }
-    var splatLibraryOpen by rememberSaveable { mutableStateOf(false) }
     var easyScanIntroOpen by rememberSaveable { mutableStateOf(false) }
-    // The Gaussian splatting menu: capture/train and the existing viewer live under it.
-    var gaussianSplattingOpen by rememberSaveable { mutableStateOf(false) }
     var uiScaleOpen by rememberSaveable { mutableStateOf(false) }
     var diagnosticsLogOpen by rememberSaveable { mutableStateOf(false) }
     val diagnosticsOn by Diagnostics.enabled.collectAsStateWithLifecycle()
@@ -3331,8 +3328,6 @@ fun EnderSlicerApp(
                         onBumpMesh = ::launchBumpMesh,
                         onBumpMeshStudio = viewModel::openBumpMeshStudio,
                         onMeshToStep = viewModel::openMeshToStep,
-                        onSplatViewer = { splatLibraryOpen = true },
-                        onGaussianSplatting = { splatLibraryOpen = true },
                         onEasyScan = {
                             if (easyScanPrefs.getBoolean("intro_ack", false)) startEasyScan()
                             else easyScanIntroOpen = true
@@ -3437,18 +3432,6 @@ fun EnderSlicerApp(
         }
     }
 
-    if (splatLibraryOpen) {
-        AppBottomSheet(onDismissRequest = { splatLibraryOpen = false }) {
-            SplatLibrarySheet(
-                onDismiss = { splatLibraryOpen = false },
-                onSendToPlate = { stlFile ->
-                    splatLibraryOpen = false
-                    viewModel.importModel(Uri.fromFile(stlFile))
-                },
-            )
-        }
-    }
-
     if (easyScanIntroOpen) {
         AlertDialog(
             onDismissRequest = { easyScanIntroOpen = false },
@@ -3486,18 +3469,6 @@ fun EnderSlicerApp(
                 TextButton(onClick = { easyScanIntroOpen = false }) { Text("Cancel") }
             },
         )
-    }
-
-    if (gaussianSplattingOpen) {
-        AppBottomSheet(onDismissRequest = { gaussianSplattingOpen = false }) {
-            GaussianSplattingSheet(
-                onDismiss = { gaussianSplattingOpen = false },
-                onOpenViewer = {
-                    gaussianSplattingOpen = false
-                    splatLibraryOpen = true
-                },
-            )
-        }
     }
 
     if (cadViewerOpen) {
@@ -4408,9 +4379,7 @@ private fun MoreScreen(
     onBumpMesh: () -> Unit,
     onBumpMeshStudio: () -> Unit,
     onMeshToStep: () -> Unit,
-    onSplatViewer: () -> Unit,
     onEasyScan: () -> Unit,
-    onGaussianSplatting: () -> Unit,
     onScanRuler: () -> Unit,
     onNonPlanar: () -> Unit,
     onConical: () -> Unit,
@@ -4531,26 +4500,12 @@ private fun MoreScreen(
                 onClick = onScanRuler,
             )
             MoreDivider()
-            // Gaussian splatting is a workspace of its own: capture, on-device training and the
-            // existing Aholo viewer behind one menu. Nothing here touches the plate or the
-            // slicer: a splat is a visual reconstruction, not a sliceable mesh.
-            MoreRow(
-                icon = AppIcons.Cube,
-                title = "Splat/PLY files",
-                subtitle = "View trained Gaussian splats and EasyScanner PLY point clouds - " +
-                    "everything stays offline on the phone",
-                enabled = !state.isBusy,
-                badge = "EXP",
-                onClick = onGaussianSplatting,
-            )
-            MoreDivider()
-            // EasyScan is a capture workspace: the handheld laser scanner writes point
-            // clouds and splats on the phone; it is not a plate action.
+            // EasyScan is a capture workspace: handheld laser & splat scanner with the unified
+            // Scans & Splats file viewer, 3D Crop Box, and STL export.
             MoreRow(
                 icon = AppIcons.Mesh,
                 title = "EasyScan",
-                subtitle = "Handheld laser scanner: ARCore pose, box capture, saves point clouds " +
-                    "and splats - nothing leaves the phone",
+                subtitle = "Handheld laser & splat scanner with Scans & Splats file viewer, 3D Crop Box and STL export - nothing leaves the phone",
                 enabled = !state.isBusy,
                 badge = "EXP",
                 onClick = onEasyScan,

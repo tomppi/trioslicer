@@ -71,28 +71,29 @@ class SplatViewerSourceTest {
     fun theAppShipsTheActivityAndADoorToIt() {
         val manifest = file("src/main/AndroidManifest.xml").readText()
         assertTrue(manifest.contains("\".splat.SplatViewerActivity\""))
+        assertTrue(manifest.contains("\".splat.SplatLibraryActivity\""))
         assertTrue(
             "hardware acceleration is what gives the page a WebGL context",
             manifest.contains("android:name=\".splat.SplatViewerActivity\"") &&
                 manifest.contains("android:hardwareAccelerated=\"true\""),
         )
         val app = file("src/main/java/com/tomppi/enderslicer/ui/EnderSlicerApp.kt").readText()
-        assertTrue("the menu entry is Splat/PLY files", app.contains("title = " + '"' + "Splat/PLY files" + '"'))
-        assertTrue(app.contains("onClick = onGaussianSplatting"))
-        assertTrue(app.contains("GaussianSplattingSheet("))
-        val sheet = file("src/main/java/com/tomppi/enderslicer/ui/GaussianSplattingSheet.kt").readText()
-        assertTrue("the viewer is its door", sheet.contains("title = " + '"' + "Splat viewer" + '"'))
-        assertTrue(sheet.contains("onClick = onOpenViewer"))
-        assertTrue("New scan is removed from the Splat/PLY files menu", !sheet.contains("title = " + '"' + "New scan" + '"'))
-        assertTrue(app.contains("SplatLibrarySheet("))
+        assertTrue(
+            "redundant Splat/PLY files menu option is removed from TrioSlicer More menu",
+            !app.contains("title = " + '"' + "Splat/PLY files" + '"'),
+        )
+        val easyScanMain = file("../easyscanapp/src/main/java/com/rawmechatronics/easyscanner/MainActivity.kt").readText()
+        assertTrue(
+            "EasyScanner Library button opens TrioSlicer SplatLibraryActivity",
+            easyScanMain.contains("com.tomppi.enderslicer.splat.SplatLibraryActivity"),
+        )
         val library = file("src/main/java/com/tomppi/enderslicer/splat/SplatLibrary.kt").readText()
         assertTrue("imports land in app storage", library.contains("File(context.filesDir, \"splats\")"))
-        assertTrue("the MIT renderer is named in the UI", file("src/main/java/com/tomppi/enderslicer/ui/SplatLibrarySheet.kt").readText().contains("Aholo"))
+        val libActivity = file("src/main/java/com/tomppi/enderslicer/splat/SplatLibraryActivity.kt").readText()
+        assertTrue("3D viewer & Crop Box live in SplatLibraryActivity", libActivity.contains("Crop Box"))
         assertTrue(
             "an imported splat can be deleted, and only after confirmation",
-            library.contains("fun delete(") &&
-                file("src/main/java/com/tomppi/enderslicer/ui/SplatLibrarySheet.kt").readText()
-                    .contains("Delete this splat?"),
+            library.contains("fun delete(") && libActivity.contains("Delete file?"),
         )
     }
 }

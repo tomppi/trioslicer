@@ -67,6 +67,11 @@
             android:exported="false"
             android:hardwareAccelerated="true" />
         <activity
+            android:name=".splat.SplatLibraryActivity"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|density|fontScale|touchscreen|keyboard|keyboardHidden|uiMode"
+            android:exported="false"
+            android:hardwareAccelerated="true" />
+        <activity
             android:name=".splat.SplatViewerActivity"
             android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|density|fontScale|touchscreen|keyboard|keyboardHidden|uiMode"
             android:exported="false"

@@ -207,7 +207,21 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         ensureVio()
 
         b.settingsButton.setOnClickListener { startActivity(Intent(this, SettingsActivity::class.java)) }
-        b.libraryButton.setOnClickListener { startActivity(Intent(this, LibraryActivity::class.java)) }
+        b.libraryButton.setOnClickListener {
+            val hostCandidates = listOf(
+                "com.tomppi.enderslicer.splat.SplatLibraryActivity",
+                "com.rawmechatronics.easyscanner.splat.SplatLibraryActivity",
+            )
+            var launched = false
+            for (cls in hostCandidates) {
+                val ok = runCatching {
+                    startActivity(Intent().setClassName(packageName, cls))
+                    true
+                }.getOrDefault(false)
+                if (ok) { launched = true; break }
+            }
+            if (!launched) startActivity(Intent(this, LibraryActivity::class.java))
+        }
         b.rangeCard.setOnClickListener { showRangeDialog() }
         b.modes.check(R.id.modeView)
         b.modes.addOnButtonCheckedListener { _, id, checked ->
