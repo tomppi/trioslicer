@@ -187,6 +187,41 @@ struct BlockNormals {
     float nw[kBlockVoxels] = {};
 };
 
+/**
+ * Contiguous slab pool for fixed-size TSDF blocks.
+ *
+ * Android's Scudo Secondary allocator calls mmap() individually for every >4-8 KB allocation.
+ * Allocating tens of thousands of individual 8 KB VoxelBlock / BlockNormals structs exhausts
+ * Linux's per-process vm.max_map_count (65,530 VMAs) and aborts with ENOMEM even with GBs of
+ * free RAM. Packing 256 blocks per ~2 MB slab cuts VMA count by 256x with stable pointers.
+ */
+template <typename T, size_t kSlabCount = 256>
+class SlabPool {
+public:
+    template <typename... Args>
+    T* emplace(Args&&... args) {
+        if (slabs_.empty() || usedInLast_ >= kSlabCount) {
+            auto slab = std::make_unique<std::vector<T>>();
+            slab->reserve(kSlabCount);
+            slabs_.push_back(std::move(slab));
+            usedInLast_ = 0;
+        }
+        auto& back = *slabs_.back();
+        back.emplace_back(std::forward<Args>(args)...);
+        ++usedInLast_;
+        return &back.back();
+    }
+
+    void clear() {
+        slabs_.clear();
+        usedInLast_ = 0;
+    }
+
+private:
+    std::vector<std::unique_ptr<std::vector<T>>> slabs_;
+    size_t usedInLast_ = 0;
+};
+
 inline uint64_t packCellKey(int gx, int gy, int gz) {
     return (static_cast<uint64_t>(gx) & 0x1fffffULL) |
            ((static_cast<uint64_t>(gy) & 0x1fffffULL) << 21) |
@@ -239,6 +274,8 @@ public:
         std::lock_guard<std::mutex> g(mu_);
         blocks_.clear();
         blockNormals_.clear();
+        blockPool_.clear();
+        normalPool_.clear();
         totalLaserHits_ = 0;
         integratedPatches_ = 0;
         lastDirtyRebuilt_ = 0;
@@ -659,7 +696,7 @@ public:
                             {
                                 uint64_t bkey = packBlockKey(blk->bx, blk->by, blk->bz);
                                 auto& bn = blockNormals_[bkey];
-                                if (!bn) bn = std::make_unique<BlockNormals>();
+                                if (!bn) bn = normalPool_.emplace();
                                 float nEffW = triW * pointWeight;
                                 bn->nx[vIdx] += static_cast<float>(nx) * nEffW;
                                 bn->ny[vIdx] += static_cast<float>(ny) * nEffW;
@@ -843,7 +880,7 @@ public:
 
         // Pass 1: Solve 3x3 QEF vertex per sign-changing cell.
         for (const auto& kv : blocks_) {
-            const VoxelBlock* blk = kv.second.get();
+            const VoxelBlock* blk = kv.second;
             if (blk->hasLaser) out.laserBlocks++;
             int gx0 = blk->bx * kBlockDim, gy0 = blk->by * kBlockDim, gz0 = blk->bz * kBlockDim;
             for (int lz = 0; lz < kBlockDim; ++lz) {
@@ -1028,7 +1065,7 @@ public:
 
         // Pass 2: Emit quads across sign-changing interior X, Y, Z grid edges.
         for (const auto& kv : blocks_) {
-            const VoxelBlock* blk = kv.second.get();
+            const VoxelBlock* blk = kv.second;
             int gx0 = blk->bx * kBlockDim, gy0 = blk->by * kBlockDim, gz0 = blk->bz * kBlockDim;
             for (int lz = 0; lz < kBlockDim; ++lz) {
                 for (int ly = 0; ly < kBlockDim; ++ly) {
@@ -1207,11 +1244,10 @@ private:
     VoxelBlock* getOrCreate(int bx, int by, int bz) {
         uint64_t key = packBlockKey(bx, by, bz);
         auto it = blocks_.find(key);
-        if (it != blocks_.end()) return it->second.get();
+        if (it != blocks_.end()) return it->second;
         if (static_cast<int>(blocks_.size()) >= maxBlocks_) return nullptr;
-        auto ptr = std::make_unique<VoxelBlock>(bx, by, bz);
-        VoxelBlock* raw = ptr.get();
-        blocks_.emplace(key, std::move(ptr));
+        VoxelBlock* raw = blockPool_.emplace(bx, by, bz);
+        blocks_.emplace(key, raw);
         return raw;
     }
 
@@ -1221,7 +1257,7 @@ private:
     int ensureDirtyBlocksCachedLocked() {
         int rebuilt = 0;
         for (auto& kv : blocks_) {
-            VoxelBlock* blk = kv.second.get();
+            VoxelBlock* blk = kv.second;
             if (blk->dirty) {
                 blk->cached = extractBlockLocked(blk);
                 blk->dirty = false;
@@ -1324,7 +1360,7 @@ private:
         } else {
             auto it = blocks_.find(packBlockKey(floorDiv8(gx), floorDiv8(gy), floorDiv8(gz)));
             if (it == blocks_.end()) return false;
-            target = it->second.get();
+            target = it->second;
             idx = localIdx(floorMod8(gx), floorMod8(gy), floorMod8(gz));
         }
         float w = target->weight[idx];
@@ -1436,8 +1472,10 @@ private:
     double invVoxel_;
     int maxBlocks_;
     double maxDepth_;
-    std::unordered_map<uint64_t, std::unique_ptr<VoxelBlock>> blocks_;
-    std::unordered_map<uint64_t, std::unique_ptr<BlockNormals>> blockNormals_;
+    SlabPool<VoxelBlock, 256> blockPool_;
+    SlabPool<BlockNormals, 256> normalPool_;
+    std::unordered_map<uint64_t, VoxelBlock*> blocks_;
+    std::unordered_map<uint64_t, BlockNormals*> blockNormals_;
     int totalLaserHits_ = 0;
     int integratedPatches_ = 0;
     int lastDirtyRebuilt_ = 0;
