@@ -560,4 +560,112 @@ class LaserMvsFusionTest {
         assertEquals(100, surfels.rgb[1].toInt() and 0xFF)
         assertEquals(50, surfels.rgb[2].toInt() and 0xFF)
     }
+
+    @Test
+    fun loadBaLaserFramesTreatsMetricBoardPoseAsMetresNotMillimetres() {
+        val scanDir = tmp.newFolder("scan-metric-board-pose")
+        val sparseDir = File(scanDir, "sparse/0").apply { mkdirs() }
+        val imagesDir = File(scanDir, "images").apply { mkdirs() }
+        val hybridLaserDir = File(scanDir, "hybrid/laser").apply { mkdirs() }
+
+        File(imagesDir, "s0000.jpg").writeBytes(byteArrayOf(1, 2, 3))
+        File(imagesDir, "s0001.jpg").writeBytes(byteArrayOf(1, 2, 3))
+        File(sparseDir, "cameras.txt").writeText("1 PINHOLE 640 480 500 500 320 240\n")
+
+        // Camera starts far from VIO origin (0.30, 0.20, 0.0) so a 0.001x bug teleports by >30 cm!
+        val ba0 = poseFromCentreAndYawZ(0.30, 0.20, 0.0, 0.0)
+        val ba50 = poseFromCentreAndYawZ(0.40, 0.28, 0.0, 0.0) // 8 cm curved detour
+        val ba100 = poseFromCentreAndYawZ(0.50, 0.20, 0.0, 0.0)
+
+        fun colmapRow(id: Int, p: LaserMvsFusion.CameraPose, name: String): String =
+            "$id ${p.q[0]} ${p.q[1]} ${p.q[2]} ${p.q[3]} ${p.t[0]} ${p.t[1]} ${p.t[2]} 1 $name\n\n"
+        File(sparseDir, "images.txt").writeText(
+            colmapRow(1, ba0, "s0000.jpg") + colmapRow(2, ba100, "s0001.jpg"),
+        )
+        val f50 = File(hybridLaserDir, "f00050.f32")
+        val lbb = ByteBuffer.allocate(12).order(ByteOrder.LITTLE_ENDIAN)
+        lbb.putFloat(0f); lbb.putFloat(0f); lbb.putFloat(400f)
+        f50.writeBytes(lbb.array())
+
+        // Mirrors real EasyScanner HD Fusion hybrid.json: images have vio_pose16 + board_pose16 (metres),
+        // while intermediate laser_frames have vio_pose16=null and metric VIO in board_pose16!
+        val hybridJson = JSONObject()
+            .put(
+                "images",
+                JSONArray()
+                    .put(
+                        JSONObject().put("file", "s0000.jpg").put("frame", 0).put("sensor_timestamp_ns", 1_000_000_000L)
+                            .put("vio_pose16", poseToRowMajor16(ba0)).put("board_pose16", poseToRowMajor16(ba0)),
+                    )
+                    .put(
+                        JSONObject().put("file", "s0001.jpg").put("frame", 100).put("sensor_timestamp_ns", 4_000_000_000L)
+                            .put("vio_pose16", poseToRowMajor16(ba100)).put("board_pose16", poseToRowMajor16(ba100)),
+                    ),
+            )
+            .put(
+                "laser_frames",
+                JSONArray()
+                    .put(
+                        JSONObject().put("frame", 50).put("sensor_timestamp_ns", 2_500_000_000L)
+                            .put("laser", "hybrid/laser/f00050.f32")
+                            .put("board_pose16", poseToRowMajor16(ba50))
+                            .put("vio_pose16", JSONObject.NULL),
+                    ),
+            )
+        File(scanDir, "hybrid/hybrid.json").writeText(hybridJson.toString())
+
+        val poses = LaserMvsFusion.readColmapPoses(File(sparseDir, "images.txt"))!!
+        val frames = LaserMvsFusion.loadBaLaserFramesTyped(Scan(scanDir), poses, scale = 1.0, vioToPoseScale = 1.0)
+        assertEquals(1, frames.size)
+        assertTrue("intermediate metric board_pose16 frame must be VIO-anchored", frames[0].vioAnchored)
+        val c = frames[0].pose.centre()
+        assertEquals(0.40, c[0], 1e-4)
+        assertEquals(0.28, c[1], 1e-4)
+        assertEquals(0.00, c[2], 1e-4)
+    }
+
+    @Test
+    fun surfaceGateKeepsOnObjectLaserAndDropsStrayPointsAndDriftedFrames() {
+        // Build a 600-point BA dense surface patch at z = 0.40 m, x in [-0.05..0.05], y in [-0.05..0.05].
+        val count = 600
+        val xyzNxyz = FloatArray(count * 6)
+        val rgb = ByteArray(count * 3)
+        for (i in 0 until count) {
+            val ix = i % 30
+            val iy = i / 30
+            xyzNxyz[i * 6] = -0.05f + ix * (0.10f / 29f)
+            xyzNxyz[i * 6 + 1] = -0.05f + iy * (0.10f / 19f)
+            xyzNxyz[i * 6 + 2] = 0.40f
+            xyzNxyz[i * 6 + 5] = -1f
+        }
+        val dense = LaserMvsFusion.DenseCloud(xyzNxyz, rgb, count, true)
+        val idPose = LaserMvsFusion.CameraPose(
+            doubleArrayOf(1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0),
+            doubleArrayOf(0.0, 0.0, 0.0),
+            doubleArrayOf(1.0, 0.0, 0.0, 0.0),
+        )
+        // Good frame: 8 points on object (z=0.402 m) + 2 far-table points (y=0.35 m) -> keeps the 8 on-object pts!
+        val goodPts = FloatArray(10 * 3)
+        for (i in 0 until 8) {
+            goodPts[i * 3] = 0f; goodPts[i * 3 + 1] = -0.02f + i * 0.005f; goodPts[i * 3 + 2] = 0.402f
+        }
+        goodPts[8 * 3] = 0f; goodPts[8 * 3 + 1] = 0.35f; goodPts[8 * 3 + 2] = 0.40f
+        goodPts[9 * 3] = 0f; goodPts[9 * 3 + 1] = -0.35f; goodPts[9 * 3 + 2] = 0.40f
+
+        // Drifted frame: 9 points 8 cm off the object (z=0.48 m) + 1 accidental hit -> entire frame rejected!
+        val driftedPts = FloatArray(10 * 3)
+        for (i in 0 until 9) {
+            driftedPts[i * 3] = 0f; driftedPts[i * 3 + 1] = -0.02f + i * 0.005f; driftedPts[i * 3 + 2] = 0.48f
+        }
+        driftedPts[9 * 3] = 0f; driftedPts[9 * 3 + 1] = 0f; driftedPts[9 * 3 + 2] = 0.40f
+
+        val frames = listOf(
+            LaserMvsFusion.LaserFrame(1, 100L, idPose, goodPts, null, null),
+            LaserMvsFusion.LaserFrame(2, 200L, idPose, driftedPts, null, null),
+        )
+        val (kept, gated) = LaserMvsFusion.filterLaserFramesBySurface(frames, dense, splatSurfels = null, cellM = 0.010, minFrameInlierFrac = 0.45)
+        assertTrue(gated)
+        assertEquals("drifted frame must be rejected completely", 1, kept.size)
+        assertEquals("only the 8 on-object points must survive from the good frame", 8, kept[0].pointsCamM.size / 3)
+    }
 }

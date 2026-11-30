@@ -162,6 +162,32 @@ Java_com_rawmechatronics_easyscanner_NativeLiveTsdf_nativeIntegrateLaser(
 }
 
 JNIEXPORT jint JNICALL
+Java_com_rawmechatronics_easyscanner_NativeLiveTsdf_nativeIntegrateLaserColored(
+    JNIEnv* env, jclass, jlong handle,
+    jdoubleArray poseR, jdoubleArray poseT, jfloatArray laserCamM, jbyteArray rgb, jfloat laserWeight
+) {
+    auto vol = acquireVol(handle);
+    if (!vol || !laserCamM) return 0;
+    jsize len = env->GetArrayLength(laserCamM);
+    if (len < 3) return 0;
+    int numPoints = len / 3;
+    Pose pose = readPose(env, poseR, poseT);
+    jfloat* ptr = env->GetFloatArrayElements(laserCamM, nullptr);
+    jbyte* rgbPtr = (rgb && env->GetArrayLength(rgb) >= numPoints * 3)
+        ? env->GetByteArrayElements(rgb, nullptr) : nullptr;
+    int count = 0;
+    {
+        std::lock_guard<std::mutex> lck(vol->mtx);
+        count = vol->integrateLaserFrame(
+            pose, ptr, numPoints, laserWeight, reinterpret_cast<const uint8_t*>(rgbPtr)
+        );
+    }
+    if (rgbPtr) env->ReleaseByteArrayElements(rgb, rgbPtr, JNI_ABORT);
+    env->ReleaseFloatArrayElements(laserCamM, ptr, JNI_ABORT);
+    return count;
+}
+
+JNIEXPORT jint JNICALL
 Java_com_rawmechatronics_easyscanner_NativeLiveTsdf_nativeIntegrateOrientedPoints(
     JNIEnv* env, jclass, jlong handle,
     jfloatArray xyzNxyz, jbyteArray rgb, jint numPoints, jfloat pointWeight

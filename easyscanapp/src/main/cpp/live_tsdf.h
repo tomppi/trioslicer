@@ -546,7 +546,10 @@ public:
         return validPx;
     }
 
-    int integrateLaserFrame(const Pose& pose, const float* laserCamM, int numPoints, float laserWeightVal = 8.0f) {
+    int integrateLaserFrame(
+        const Pose& pose, const float* laserCamM, int numPoints,
+        float laserWeightVal = 8.0f, const uint8_t* rgb = nullptr
+    ) {
         std::lock_guard<std::mutex> g(mu_);
         double cx, cy, cz;
         pose.cameraCentre(cx, cy, cz);
@@ -556,6 +559,9 @@ public:
         for (int i = 0; i < numPoints; ++i) {
             double lx = laserCamM[i * 3], ly = laserCamM[i * 3 + 1], lz = laserCamM[i * 3 + 2];
             if (!std::isfinite(lx) || !std::isfinite(ly) || !std::isfinite(lz) || lz <= 0.04 || lz > maxDepth_) continue;
+            uint8_t cr = rgb ? rgb[i * 3] : 0;
+            uint8_t cg = rgb ? rgb[i * 3 + 1] : 0;
+            uint8_t cb = rgb ? rgb[i * 3 + 2] : 0;
             double px, py, pz;
             pose.cameraToWorld(lx, ly, lz, px, py, pz);
             double vx = px - cx, vy = py - cy, vz = pz - cz;
@@ -606,6 +612,16 @@ public:
                             blk->tsdf[vIdx] = prevW <= 0.0f ? tsdfSample : (blk->tsdf[vIdx] * prevW + tsdfSample * effW) / (prevW + effW);
                             blk->weight[vIdx] = std::min(kMaxVoxelWeight, prevW + effW);
                             blk->laserWeight[vIdx] = std::min(kMaxVoxelWeight, blk->laserWeight[vIdx] + effW);
+                            if (rgb) {
+                                if (!blk->hasColor[vIdx]) {
+                                    blk->r[vIdx] = cr; blk->g[vIdx] = cg; blk->b[vIdx] = cb; blk->hasColor[vIdx] = 1;
+                                } else {
+                                    float a = std::clamp(triW * 0.35f, 0.05f, 0.45f);
+                                    blk->r[vIdx] = static_cast<uint8_t>(std::clamp(blk->r[vIdx] * (1.0f - a) + cr * a, 0.0f, 255.0f));
+                                    blk->g[vIdx] = static_cast<uint8_t>(std::clamp(blk->g[vIdx] * (1.0f - a) + cg * a, 0.0f, 255.0f));
+                                    blk->b[vIdx] = static_cast<uint8_t>(std::clamp(blk->b[vIdx] * (1.0f - a) + cb * a, 0.0f, 255.0f));
+                                }
+                            }
                             blk->hasLaser = true;
                             markDirtyAround(blk, blx, bly, blz);
                         }

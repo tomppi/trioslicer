@@ -54,13 +54,40 @@ object LaserInit {
             LaserMvsFusion.loadMaskViews(scan, poses, scale = 1.0, maxViews = 16)
         } else emptyList()
 
-        val frames = if (maskViews.isNotEmpty() && intr != null && scaledFrames.isNotEmpty()) {
+        val maskedFrames = if (maskViews.isNotEmpty() && intr != null && scaledFrames.isNotEmpty()) {
             LaserMvsFusion.filterLaserFramesByMasks(scaledFrames, maskViews, intr).first
         } else scaledFrames
 
         val dense = if (rawDense != null && maskViews.isNotEmpty() && intr != null) {
             LaserMvsFusion.filterByMasks(scan, rawDense, poses, intr, scale = 1.0, preloadedViews = maskViews).first
         } else rawDense
+
+        // Gate laser frames against BA dense cloud (in COLMAP units) so stray air/table laser hits
+        // or drifted laser frames are never seeded into Cross3DGS.
+        val frames = if (maskedFrames.isNotEmpty() && dense != null && dense.count >= 500) {
+            val invF = invScale.toFloat()
+            val colmapFrames = if (abs(invScale - 1.0) > 1e-4) {
+                maskedFrames.map { lf ->
+                    val scaled = FloatArray(lf.pointsCamM.size) { i -> lf.pointsCamM[i] * invF }
+                    lf.copy(pointsCamM = scaled)
+                }
+            } else maskedFrames
+            val (gatedColmap, gated) = LaserMvsFusion.filterLaserFramesBySurface(
+                laserFrames = colmapFrames,
+                dense = dense,
+                splatSurfels = null,
+                cellM = 0.015 * invScale,
+                minFrameInlierFrac = 0.35,
+            )
+            if (gated) {
+                if (abs(invScale - 1.0) > 1e-4) {
+                    val fwdF = laserScale.toFloat()
+                    gatedColmap.map { lf ->
+                        lf.copy(pointsCamM = FloatArray(lf.pointsCamM.size) { i -> lf.pointsCamM[i] * fwdF })
+                    }
+                } else gatedColmap
+            } else maskedFrames
+        } else maskedFrames
 
         val hasLaser = frames.isNotEmpty()
         val hasDense = dense != null && dense.count > 0

@@ -37,6 +37,10 @@ object NativeLiveTsdf {
         handle: Long,
         poseR: DoubleArray, poseT: DoubleArray, laserCamM: FloatArray, laserWeight: Float,
     ): Int
+    @JvmStatic external fun nativeIntegrateLaserColored(
+        handle: Long,
+        poseR: DoubleArray, poseT: DoubleArray, laserCamM: FloatArray, rgb: ByteArray?, laserWeight: Float,
+    ): Int
     @JvmStatic external fun nativeIntegrateOrientedPoints(
         handle: Long,
         xyzNxyz: FloatArray, rgb: ByteArray?, numPoints: Int, pointWeight: Float,
