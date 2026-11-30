@@ -114,7 +114,6 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.tomppi.enderslicer.BuildConfig
-import com.tomppi.splatproto.PipelineActivity
 import com.tomppi.enderslicer.annotation.AnnotationAnchor
 import com.tomppi.enderslicer.annotation.AnnotationGesture
 import com.tomppi.enderslicer.annotation.AnnotationKind
