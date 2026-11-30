@@ -37,7 +37,7 @@ object LaserOnlyExporter {
     fun export(
         sessionDir: File,
         filesDir: File,
-        preferredVoxelMm: Float = 1.0f,
+        preferredVoxelMm: Float = 0.5f,
     ): Result {
         val csv = File(sessionDir, "frames.csv")
         require(csv.isFile) { "Missing frames.csv in ${sessionDir.name}" }
@@ -106,13 +106,13 @@ object LaserOnlyExporter {
         val splatOk = runCatching { SplatExporter.convert(plyFile, splatFile, voxelMm = 0f) > 0 }.getOrDefault(false)
 
         val spanM = robustSpanMetres(worldXyzM)
-        val voxelMm = max(preferredVoxelMm, (spanM * 1000.0 / 450.0).toFloat()).coerceIn(0.75f, 8.0f)
+        val voxelMm = max(preferredVoxelMm, (spanM * 1000.0 / 600.0).toFloat()).coerceIn(0.4f, 6.0f)
         val voxelM = voxelMm * 0.001f
         val scansDir = File(filesDir, "scans").apply { mkdirs() }
         val stlOut = File(scansDir, "laser-only-${sessionDir.name}.stl")
         var triangles = 0
         if (NativeLiveTsdf.available) {
-            val handle = NativeLiveTsdf.nativeCreate(voxelM, voxelM * 4.0f, 131072, max(4.0, spanM * 3.0))
+            val handle = NativeLiveTsdf.nativeCreate(voxelM, voxelM * 4.0f, 262144, max(4.0, spanM * 3.0))
             try {
                 for (f in frames) {
                     NativeLiveTsdf.nativeIntegrateLaser(handle, f.pose.r, f.pose.t, f.pointsCamM, 12.0f)

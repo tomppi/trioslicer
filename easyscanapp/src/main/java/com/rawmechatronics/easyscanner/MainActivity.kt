@@ -104,6 +104,8 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
     private var lastCaptureKind: Step = Step.FUSION
     /** Active high-res Splat-only capture session (null when idle). */
     @Volatile private var splatSession: SplatCaptureSession? = null
+    /** Active simultaneous high-res still session running alongside 30 Hz laser in Fusion mode. */
+    @Volatile private var fusionStillSession: SplatCaptureSession? = null
     private var splatFinishedDir: File? = null
     private var splatFinishedCount = 0
     private var splatFinishedResolution = ""
@@ -324,6 +326,10 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         // into the next frame. Tear it down; onResume creates a fresh one.
         if (liveMesh.active) stopLiveMesh()
         splatSession?.let {
+            it.paused = true
+            it.onStillFailed()
+        }
+        fusionStillSession?.let {
             it.paused = true
             it.onStillFailed()
         }
@@ -738,7 +744,12 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         val pts = b.fusionPreviewView.totalCapturedPoints
         val kfs = b.fusionPreviewView.totalKeyframes
         val ptsLabel = if (pts >= 1000) "%.1fk".format(Locale.US, pts / 1000f) else pts.toString()
-        val text = if (lastCaptureKind == Step.LASER_ONLY) "$ptsLabel pts" else "$ptsLabel pts · $kfs kf"
+        val fs = fusionStillSession
+        val text = when {
+            lastCaptureKind == Step.LASER_ONLY -> "$ptsLabel pts"
+            fs != null -> "$ptsLabel pts · ${fs.savedCount} HD"
+            else -> "$ptsLabel pts · $kfs kf"
+        }
         b.fusionPreviewBadge.setIfChanged(text)
     }
 
@@ -1071,13 +1082,13 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         camera.captureStill()
     }
 
-    /** A still is back (still thread): route to active Splat session or Rust core photo session. */
+    /** A still is back (still thread): route to active Splat / Fusion HD still session or Rust core photo session. */
     private fun onStill(s: Still) {
-        val splat = splatSession
-        if (splat != null) {
+        val activeStill = splatSession ?: fusionStillSession
+        if (activeStill != null) {
             try {
                 val pose16 = processor.lastVioPose16
-                val entry = splat.recordStill(s, pose16)
+                val entry = activeStill.recordStill(s, pose16)
                 val pose = pose16?.let { RigidPose.fromRowMajor16(it, 1.0) }
                 if (entry != null && pose != null) {
                     b.fusionPreviewView.pushFrame(null, null, pose, isKeyframe = true)
@@ -1089,8 +1100,8 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                     }
                 }
             } catch (e: IOException) {
-                splat.onStillFailed()
-                main.post { status("Splat photo not written: ${e.message}") }
+                activeStill.onStillFailed()
+                main.post { status("High-res still not written: ${e.message}") }
             }
             return
         }
@@ -1111,13 +1122,13 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
      * few); when none is possible at all the session carries on without photos.
      */
     private fun onStillFailed(msg: String, fatal: Boolean) {
-        val splat = splatSession
-        if (splat != null) {
-            splat.onStillFailed()
+        val activeStill = splatSession ?: fusionStillSession
+        if (activeStill != null) {
+            activeStill.onStillFailed()
             status(msg)
             if (fatal) {
                 Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
-                splat.paused = true
+                activeStill.paused = true
                 renderWizard()
             }
             return
@@ -1476,8 +1487,8 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         layout.addView(tolSeek)
         layout.addView(note)
 
-        AlertDialog.Builder(this)
-            .setTitle("Focus capture range")
+        val dlg = AlertDialog.Builder(this)
+            .setTitle(if (!expert && wizard.step == Step.FUSION) "Fusion capture settings" else "Focus capture range")
             .setView(layout)
             .setPositiveButton("Apply") { _, _ ->
                 AppSettings.saveCaptureRange(this, enabled, tolCm)
@@ -1485,7 +1496,27 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                 renderWizard()
             }
             .setNegativeButton(android.R.string.cancel, null)
-            .show()
+            .create()
+
+        if (!expert && wizard.step == Step.FUSION && info?.stillSizes?.isNotEmpty() == true) {
+            val hdSize = info?.let { selectedSplatStillSizes(it).firstOrNull() }
+                ?.let { "${it.width}×${it.height}" } ?: "auto"
+            val resBtn = Button(this).apply {
+                text = "HD still resolution: $hdSize (change)"
+                setOnClickListener {
+                    AppSettings.saveCaptureRange(this@MainActivity, enabled, tolCm)
+                    applySettingsLive()
+                    dlg.dismiss()
+                    showSplatResolutionDialog()
+                }
+            }
+            val lp = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = pad / 2 }
+            layout.addView(resBtn, lp)
+        }
+        dlg.show()
     }
 
     /** Distance the lens was focused at, mm: the saved calibration focus first, then the lock. */
@@ -1935,15 +1966,29 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                 val hiCm = targetCm + tolCm
                 val rangeLabel = if (st.captureRangeEnabled) "±$tolCm cm" else "Off"
                 val capturingNow = scanOn || (processor.recordingActive && !rangePausedByApp)
+                val fs = fusionStillSession
+                val hdCount = fs?.savedCount ?: 0
+                val hdMax = fs?.maxPhotos ?: SplatCaptureSession.DEFAULT_MAX_PHOTOS
+                val hdSize = fs?.takeIf { it.lastWidth > 0 }?.let { "${it.lastWidth}×${it.lastHeight}" }
+                    ?: info?.let { selectedSplatStillSizes(it).firstOrNull() }?.let { "${it.width}×${it.height}" }
+                    ?: "HD"
                 val line1 = when {
-                    open && rangePausedByApp -> "Paused (out of range · move to $loCm–$hiCm cm to resume) · $recFrames frames ($skipped skipped)"
+                    open && rangePausedByApp && !isLaserOnly ->
+                        "Paused (out of range · move to $loCm–$hiCm cm) · $recFrames sweeps · $hdCount/$hdMax HD ($skipped skipped)"
+                    open && rangePausedByApp ->
+                        "Paused (out of range · move to $loCm–$hiCm cm to resume) · $recFrames frames ($skipped skipped)"
                     open && capturingNow && isLaserOnly -> "Laser capturing · $recFrames sweeps · $laserPts pts/frame"
-                    open && capturingNow -> "Capturing · $recFrames frames · laser $laserPts pts/frame"
+                    open && capturingNow -> "Fusion capturing · $recFrames sweeps · $hdCount/$hdMax HD ($hdSize) · $laserPts pts/frame"
+                    open && !isLaserOnly -> "Paused · $recFrames sweeps · $hdCount/$hdMax HD ($hdSize)"
                     open -> "Paused · $recFrames frames recorded"
                     isLaserOnly -> getString(R.string.body_laser_only)
-                    else -> getString(R.string.body_scan)
+                    else -> "Full-rate 30 Hz laser sweeps + simultaneous $hdSize HD stills (no DA3). Sweep slowly around the object."
                 }
-                val line2 = "$vioText · Focus $targetCm cm ($loCm–$hiCm cm)"
+                val line2 = if (isLaserOnly) {
+                    "$vioText · Focus $targetCm cm ($loCm–$hiCm cm)"
+                } else {
+                    "$vioText · HD $hdSize · Focus $targetCm cm ($loCm–$hiCm cm)"
+                }
                 body = "$line1\n$line2"
                 val poseBtnLabel = "Pose: " + tagTracker.mode.label
                 val startRes = if (isLaserOnly) R.string.act_start_laser_only else R.string.act_start_fusion
@@ -2119,6 +2164,11 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         if (scanOn || rangePausedByApp || processor.recordingActive) {
             rangePausedByApp = false
             processor.recordingActive = false
+            fusionStillSession?.let {
+                it.paused = true
+                it.onStillFailed()
+            }
+            if (splatSession == null) processor.splatAutoCaptureHook = null
             processor.command(Cmd.SCAN_STOP)
             vio?.warmupDone = false   // the next start warms up again
             renderWizard()
@@ -2152,23 +2202,54 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         ensureLaserOn()
         lastCaptureKind = if (laserOnly) Step.LASER_ONLY else Step.FUSION
         scanStartGraceUntilMs = android.os.SystemClock.elapsedRealtime() + 1500L
+        val inf = info ?: return
         if (photoDir != null) {
             rangePausedByApp = false
             processor.recordingActive = true
+            if (!laserOnly) {
+                camera.forceAutofocus = false
+                val sizes = selectedSplatStillSizes(inf)
+                if (sizes.isNotEmpty()) camera.setStills(sizes)
+                fusionStillSession?.paused = false
+                attachFusionStillAutoCaptureHook()
+            }
             processor.command(Cmd.SCAN_START)
             return
         }
-        val inf = info ?: return
-        // Fusion mode records 640x480 keyframes every 3rd frame (`imageEveryN = 3`).
-        // Laser-Only skips JPEG encoding completely (`imageEveryN = 0`) for maximum 20 Hz laser speed.
-        val everyN = if (laserOnly) 0 else 3
-        startPhotos(photos = false, fresh = true, imageEveryN = everyN) {
+        // Both Laser-Only and HD Fusion skip slow YUV->NV21->JPEG encoding (`imageEveryN = 0`)
+        // for full 20-30 Hz laser sweeps; Fusion simultaneously captures hardware-encoded
+        // Camera2 HD stills into `splat_photos/` at the calibrated locked focus.
+        val metaKind = if (laserOnly) "laser_only_scan" else "fusion_hd_scan"
+        startPhotos(photos = false, fresh = true, imageEveryN = 0, metaKind = metaKind) {
             processor.resetRangeGate()
             rangePausedByApp = false
             processor.recordingActive = true
             scanStartGraceUntilMs = android.os.SystemClock.elapsedRealtime() + 1500L
+            if (!laserOnly) {
+                val dir = photoDir
+                val stillSizes = selectedSplatStillSizes(inf)
+                if (dir != null && stillSizes.isNotEmpty()) {
+                    camera.forceAutofocus = false
+                    fusionStillSession = SplatCaptureSession(dir)
+                    camera.setStills(stillSizes)
+                    attachFusionStillAutoCaptureHook()
+                }
+            }
             setFusionPreviewVisible(true, reset = true)
             processor.command(Cmd.SCAN_START)
+        }
+    }
+
+    private fun attachFusionStillAutoCaptureHook() {
+        processor.splatAutoCaptureHook = { pose ->
+            val fs = fusionStillSession
+            val st = settings
+            val rangeOk = st?.captureRangeEnabled != true || processor.lastRangeEval.allowCapture
+            if (fs != null && processor.recordingActive && !rangePausedByApp && rangeOk &&
+                fs.shouldAutoCapture(android.os.SystemClock.elapsedRealtime(), pose)
+            ) {
+                camera.captureStill()
+            }
         }
     }
 
@@ -2179,6 +2260,15 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         laserOnlyExportResult = null
         rangePausedByApp = false
         processor.recordingActive = false
+        val fs = fusionStillSession
+        if (fs != null && fs.savedCount > 0) {
+            val camId = info?.id ?: "0"
+            val liveIntr = runCatching {
+                val f = File(filesDir, "live_intrinsics.json")
+                if (f.isFile) f.readText() else null
+            }.getOrNull()
+            runCatching { fs.writeManifest(camId, liveIntr, mode = "fused") }
+        }
         processor.command(Cmd.PHOTOS_STOP) { exportSession(dir) }
         endPhotos()
         copied = null
@@ -2187,7 +2277,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         wizard.finished()
     }
 
-    /** Close a Laser-Only session and export direct metric PLY + CloudView + 1.0 mm STL immediately. */
+    /** Close a Laser-Only session and export direct metric PLY + CloudView + 0.5 mm STL immediately. */
     private fun finishLaserOnlyScan() {
         val dir = photoDir ?: return
         lastCaptureKind = Step.LASER_ONLY
@@ -2196,7 +2286,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         processor.recordingActive = false
         processor.command(Cmd.PHOTOS_STOP) {
             Thread {
-                val res = runCatching { LaserOnlyExporter.export(dir, filesDir, preferredVoxelMm = 1.0f) }
+                val res = runCatching { LaserOnlyExporter.export(dir, filesDir, preferredVoxelMm = 0.5f) }
                 runOnUiThread {
                     if (isFinishing || isDestroyed || exporting != dir) return@runOnUiThread
                     res.onSuccess { out ->
@@ -2216,7 +2306,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         endPhotos()
         copied = null
         exporting = dir
-        copyNote = "Building metric laser cloud and 1.0 mm STL…"
+        copyNote = "Building metric laser cloud and 0.5 mm STL…"
         wizard.finished()
     }
 
@@ -2290,7 +2380,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         val currentKey = splatStillResolutionPref()
         val checked = keys.indexOf(currentKey).takeIf { it >= 0 } ?: 0
         AlertDialog.Builder(this)
-            .setTitle("Splat capture resolution")
+            .setTitle("High-res still resolution")
             .setSingleChoiceItems(labels.toTypedArray(), checked) { dlg, which ->
                 val picked = keys[which]
                 prefs().edit().putString("splat_still_resolution", picked).apply()
@@ -2688,6 +2778,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         photos: Boolean = true,
         fresh: Boolean = false,
         imageEveryN: Int = 3,
+        metaKind: String? = null,
         onOpen: () -> Unit = {},
     ) {
         val inf = info ?: return
@@ -2712,7 +2803,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
             // engine.rs open_photos: anything else is a refusal
             if (msg.startsWith("photos on")) {
                 if (photoSerial == serial && photoDir != null) {
-                    startHybridRecorder(dir, imageEveryN = imageEveryN)
+                    startHybridRecorder(dir, imageEveryN = imageEveryN, metaKind = metaKind)
                     onOpen()
                 }
             } else if (photoSerial == serial && photoDir != null) {
@@ -2734,6 +2825,8 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
     /** Forget the session on this side and give the camera its still stream back. */
     private fun endPhotos() {
         stopHybridRecorder()
+        fusionStillSession = null
+        if (splatSession == null) processor.splatAutoCaptureHook = null
         setFusionPreviewVisible(false)
         photoDir = null
         camera.setStills(emptyList())
@@ -2741,10 +2834,11 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
     }
 
     /** Record the scanner's IMU, VIO and laser streams into the same session as its photographs. */
-    private fun startHybridRecorder(dir: File, imageEveryN: Int = 3) {
+    private fun startHybridRecorder(dir: File, imageEveryN: Int = 3, metaKind: String? = null) {
         stopHybridRecorder()
+        val kind = metaKind ?: if (imageEveryN == 0) "laser_only_scan" else "hybrid_scan"
         val meta = JSONObject()
-            .put("kind", if (imageEveryN == 0) "laser_only_scan" else "hybrid_scan")
+            .put("kind", kind)
             .put("recorded_by", "easyscanner")
             .put("session", dir.name)
             .toString(2)

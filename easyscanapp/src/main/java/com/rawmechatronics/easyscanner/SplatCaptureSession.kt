@@ -129,7 +129,11 @@ class SplatCaptureSession(
     fun snapshotEntries(): List<Entry> = synchronized(lock) { entries.toList() }
 
     /** Persists `splat_session.json` so SplatProto imports the high-res JPEGs directly. */
-    fun writeManifest(cameraId: String, calibratedIntrinsicsJson: String? = null): File {
+    fun writeManifest(
+        cameraId: String,
+        calibratedIntrinsicsJson: String? = null,
+        mode: String = "splat_only",
+    ): File {
         val snap = snapshotEntries()
         val utc = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", Locale.US)
             .apply { timeZone = TimeZone.getTimeZone("UTC") }
@@ -151,7 +155,7 @@ class SplatCaptureSession(
         val sb = StringBuilder(512 + snap.size * 220)
         sb.append("{\n")
         sb.append("  \"schema\": \"easyscanner.splat_session.v1\",\n")
-        sb.append("  \"mode\": \"splat_only\",\n")
+        sb.append("  \"mode\": ").append(esc(mode)).append(",\n")
         sb.append("  \"session_id\": ").append(esc(sessionDir.name)).append(",\n")
         sb.append("  \"created_utc\": ").append(esc(utc)).append(",\n")
         sb.append("  \"camera_id\": ").append(esc(cameraId)).append(",\n")

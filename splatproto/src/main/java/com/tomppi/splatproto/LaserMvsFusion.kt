@@ -62,6 +62,18 @@ object LaserMvsFusion {
         val hasNormals: Boolean,
     )
 
+    data class ColorSource(
+        val file: File,
+        val pose: CameraPose,
+    )
+
+    data class MaskView(
+        val pose: CameraPose,
+        val mask: ByteArray,
+        val w: Int,
+        val h: Int,
+    )
+
     data class LaserFrame(
         val frame: Int,
         val timestampNs: Long,
@@ -70,6 +82,7 @@ object LaserMvsFusion {
         val keyframeFile: File?,
         val keyframePose: CameraPose?,
         val vioAnchored: Boolean = false,
+        val colorSources: List<ColorSource> = emptyList(),
     )
 
     data class Result(
@@ -452,6 +465,7 @@ object LaserMvsFusion {
         val colorFile: File,
         val colorPose: CameraPose,
         val vioAnchored: Boolean,
+        val colorSources: List<ColorSource> = emptyList(),
     )
 
     private fun resolvePoseForFrame(
@@ -468,27 +482,42 @@ object LaserMvsFusion {
         vioOf: (Any) -> CameraPose?,
     ): ResolvedFramePose? {
         if (sorted.isEmpty() || frame < 0) return null
-        fun pickColorSource(nearIdx: Int): Any {
-            // Avoid sampling RGB from the exact frame where the red laser line sits on that pixel.
-            if (sorted.size >= 2 && abs(frameOf(sorted[nearIdx]) - frame) <= 1) {
-                val alt = if (nearIdx + 1 < sorted.size) nearIdx + 1 else nearIdx - 1
-                return sorted[alt]
+        fun pickColorSources(nearIdx: Int): List<ColorSource> {
+            val out = ArrayList<ColorSource>(3)
+            val seen = HashSet<Int>(3)
+            fun add(idx: Int) {
+                if (idx in sorted.indices && seen.add(idx)) {
+                    val item = sorted[idx]
+                    out.add(ColorSource(fileOf(item), poseOf(item)))
+                }
             }
-            return sorted[nearIdx]
+            // Prefer neighboring HD keyframes first when `nearIdx` is the exact laser frame
+            // so the laser stripe pixel doesn't contaminate RGB color.
+            if (sorted.size >= 2 && abs(frameOf(sorted[nearIdx]) - frame) <= 1) {
+                add(nearIdx + 1)
+                add(nearIdx - 1)
+                add(nearIdx)
+            } else {
+                add(nearIdx)
+                add(nearIdx + 1)
+                add(nearIdx - 1)
+            }
+            return out
         }
         fun extrapolateFromEdge(edge: Any, nearIdx: Int): ResolvedFramePose {
             val edgeBa = poseOf(edge)
             val edgeVio = vioOf(edge)
-            val colorSrc = pickColorSource(nearIdx)
+            val sources = pickColorSources(nearIdx)
+            val primary = sources.first()
             if (frameVio != null && edgeVio != null) {
                 val step = dist3(edgeVio.centre(), frameVio.centre()) * vioToPoseScale
                 val rot = rotationAngleDeg(edgeVio.r, frameVio.r)
-                if (step < 0.25 * vioToPoseScale && rot < 35.0) {
+                if (step < 0.35 * vioToPoseScale && rot < 40.0) {
                     val prop = propagateFromAnchor(edgeBa, edgeVio, frameVio, vioToPoseScale)
-                    return ResolvedFramePose(prop, fileOf(colorSrc), poseOf(colorSrc), vioAnchored = true)
+                    return ResolvedFramePose(prop, primary.file, primary.pose, vioAnchored = true, colorSources = sources)
                 }
             }
-            return ResolvedFramePose(edgeBa, fileOf(colorSrc), poseOf(colorSrc), vioAnchored = false)
+            return ResolvedFramePose(edgeBa, primary.file, primary.pose, vioAnchored = false, colorSources = sources)
         }
         var lo = 0
         var hi = sorted.size - 1
@@ -497,25 +526,26 @@ object LaserMvsFusion {
             if (frameOf(sorted[mid]) < frame) lo = mid + 1 else hi = mid
         }
         byFrame[frame]?.let { exact ->
-            val colorSrc = pickColorSource(lo)
-            return ResolvedFramePose(poseOf(exact), fileOf(colorSrc), poseOf(colorSrc), vioAnchored = false)
+            val sources = pickColorSources(lo)
+            val primary = sources.first()
+            return ResolvedFramePose(poseOf(exact), primary.file, primary.pose, vioAnchored = false, colorSources = sources)
         }
         val right = sorted[lo]
         if (lo == 0) {
-            if (abs(frameOf(right) - frame) > 20) return null
+            if (abs(frameOf(right) - frame) > 90) return null
             return extrapolateFromEdge(right, 0)
         }
         val left = sorted[lo - 1]
         val f0 = frameOf(left)
         val f1 = frameOf(right)
         if (frame > f1) {
-            if (frame - f1 > 20) return null
+            if (frame - f1 > 90) return null
             return extrapolateFromEdge(right, lo)
         }
         val spanFrames = f1 - f0
-        if (spanFrames <= 0 || spanFrames > 60) {
+        if (spanFrames <= 0 || spanFrames > 300) {
             val nearIdx = if (abs(frame - f0) <= abs(f1 - frame)) lo - 1 else lo
-            if (min(abs(frame - f0), abs(f1 - frame)) > 20) return null
+            if (min(abs(frame - f0), abs(f1 - frame)) > 90) return null
             return extrapolateFromEdge(sorted[nearIdx], nearIdx)
         }
         val t0 = tsOf(left); val t1 = tsOf(right)
@@ -525,7 +555,8 @@ object LaserMvsFusion {
             (frame - f0).toDouble() / spanFrames.toDouble()
         }
         val nearIdx = if (alpha < 0.5) lo - 1 else lo
-        val colorSrc = pickColorSource(nearIdx)
+        val sources = pickColorSources(nearIdx)
+        val primary = sources.first()
         val vioL = vioOf(left)
         val vioR = vioOf(right)
         if (frameVio != null && vioL != null && vioR != null) {
@@ -539,11 +570,11 @@ object LaserMvsFusion {
                 vioToPoseScale = vioToPoseScale,
             )
             if (anchored != null) {
-                return ResolvedFramePose(anchored, fileOf(colorSrc), poseOf(colorSrc), vioAnchored = true)
+                return ResolvedFramePose(anchored, primary.file, primary.pose, vioAnchored = true, colorSources = sources)
             }
         }
         val interp = interpolatePose(poseOf(left), poseOf(right), alpha)
-        return ResolvedFramePose(interp, fileOf(colorSrc), poseOf(colorSrc), vioAnchored = false)
+        return ResolvedFramePose(interp, primary.file, primary.pose, vioAnchored = false, colorSources = sources)
     }
 
     /**
@@ -648,26 +679,21 @@ object LaserMvsFusion {
         return median
     }
 
-    /**
-     * Filters a world-space point cloud through U2Net object masks (`masks/<name>.png`) when
-     * present. Points projected into up to 8 views are kept if at least half the views that see
-     * them classify that pixel as foreground (> 127).
-     */
-    fun filterByMasks(
+    /** Loads up to [maxViews] evenly distributed U2Net foreground masks paired with scaled BA poses. */
+    fun loadMaskViews(
         scan: Scan,
-        cloud: DenseCloud,
         colmapPoses: Map<String, CameraPose>,
-        intr: Intrinsics,
         scale: Double,
-    ): Pair<DenseCloud, Boolean> {
+        maxViews: Int = 16,
+    ): List<MaskView> {
         val masksDir = File(scan.dir, "masks")
-        if (!masksDir.isDirectory) return cloud to false
-        data class MaskView(val pose: CameraPose, val mask: ByteArray, val w: Int, val h: Int)
+        if (!masksDir.isDirectory) return emptyList()
         val candidates = colmapPoses.entries.sortedBy { it.key }
-        val step = max(1, candidates.size / 10)
-        val views = ArrayList<MaskView>()
+        if (candidates.isEmpty()) return emptyList()
+        val step = max(1, candidates.size / maxViews)
+        val views = ArrayList<MaskView>(min(maxViews, candidates.size))
         var idx = 0
-        while (idx < candidates.size && views.size < 10) {
+        while (idx < candidates.size && views.size < maxViews) {
             val (name, pose) = candidates[idx]
             val stem = name.substringBeforeLast('.')
             val maskFile = File(masksDir, "$stem.png").takeIf { it.isFile }
@@ -685,6 +711,52 @@ object LaserMvsFusion {
             }
             idx += step
         }
+        return views
+    }
+
+    /** Returns true if a world-space 3D point projects onto foreground in at least half of observing mask views. */
+    fun isPointInMaskForeground(
+        wx: Double,
+        wy: Double,
+        wz: Double,
+        views: List<MaskView>,
+        intr: Intrinsics,
+    ): Boolean {
+        if (views.isEmpty()) return true
+        var seen = 0
+        var fg = 0
+        for (mv in views) {
+            val r = mv.pose.r; val t = mv.pose.t
+            val cz = r[6] * wx + r[7] * wy + r[8] * wz + t[2]
+            if (cz <= 0.02) continue
+            val cx = r[0] * wx + r[1] * wy + r[2] * wz + t[0]
+            val cy = r[3] * wx + r[4] * wy + r[5] * wz + t[1]
+            val u = intr.fx * (cx / cz) + intr.cx
+            val v = intr.fy * (cy / cz) + intr.cy
+            val mu = (u * mv.w / max(1, intr.width)).toInt()
+            val mvY = (v * mv.h / max(1, intr.height)).toInt()
+            if (mu in 0 until mv.w && mvY in 0 until mv.h) {
+                seen++
+                if (mv.mask[mvY * mv.w + mu].toInt() != 0) fg++
+            }
+        }
+        return seen == 0 || fg * 2 >= seen
+    }
+
+    /**
+     * Filters a world-space point cloud through U2Net object masks (`masks/<name>.png`) when
+     * present. Points projected into up to 16 views are kept if at least half the views that see
+     * them classify that pixel as foreground (> 127).
+     */
+    fun filterByMasks(
+        scan: Scan,
+        cloud: DenseCloud,
+        colmapPoses: Map<String, CameraPose>,
+        intr: Intrinsics,
+        scale: Double,
+        preloadedViews: List<MaskView>? = null,
+    ): Pair<DenseCloud, Boolean> {
+        val views = preloadedViews ?: loadMaskViews(scan, colmapPoses, scale)
         if (views.isEmpty()) return cloud to false
 
         val keptXyz = FloatArray(cloud.count * 6)
@@ -695,24 +767,7 @@ object LaserMvsFusion {
             val wx = cloud.xyzNxyz[fo].toDouble()
             val wy = cloud.xyzNxyz[fo + 1].toDouble()
             val wz = cloud.xyzNxyz[fo + 2].toDouble()
-            var seen = 0
-            var fg = 0
-            for (mv in views) {
-                val r = mv.pose.r; val t = mv.pose.t
-                val cz = r[6] * wx + r[7] * wy + r[8] * wz + t[2]
-                if (cz <= 0.02) continue
-                val cx = r[0] * wx + r[1] * wy + r[2] * wz + t[0]
-                val cy = r[3] * wx + r[4] * wy + r[5] * wz + t[1]
-                val u = intr.fx * (cx / cz) + intr.cx
-                val v = intr.fy * (cy / cz) + intr.cy
-                val mu = (u * mv.w / max(1, intr.width)).toInt()
-                val mvY = (v * mv.h / max(1, intr.height)).toInt()
-                if (mu in 0 until mv.w && mvY in 0 until mv.h) {
-                    seen++
-                    if (mv.mask[mvY * mv.w + mu].toInt() != 0) fg++
-                }
-            }
-            if (seen == 0 || fg * 2 >= seen) {
+            if (isPointInMaskForeground(wx, wy, wz, views, intr)) {
                 val ko = kept * 6
                 for (k in 0 until 6) keptXyz[ko + k] = cloud.xyzNxyz[fo + k]
                 val co = i * 3; val kco = kept * 3
@@ -723,7 +778,7 @@ object LaserMvsFusion {
             }
         }
         if (kept < 100) return cloud to false
-        Log.i(TAG, "Mask filter kept $kept / ${cloud.count} dense MVS points across ${views.size} views")
+        runCatching { Log.i(TAG, "Mask filter kept $kept / ${cloud.count} dense MVS points across ${views.size} views") }
         return DenseCloud(
             xyzNxyz = keptXyz.copyOf(kept * 6),
             rgb = keptRgb.copyOf(kept * 3),
@@ -732,11 +787,98 @@ object LaserMvsFusion {
         ) to true
     }
 
+    /**
+     * Filters BA-posed laser sweeps through U2Net object masks so background table/desk laser
+     * points are excluded from `laser-ba-refined.ply`, `fused-cloud.ply`, and TSDF meshing.
+     * Falls back to unmasked frames if fewer than 5% of laser points survive.
+     */
+    fun filterLaserFramesByMasks(
+        laserFrames: List<LaserFrame>,
+        views: List<MaskView>,
+        intr: Intrinsics,
+    ): Pair<List<LaserFrame>, Boolean> {
+        if (laserFrames.isEmpty() || views.isEmpty()) return laserFrames to false
+        var totalPts = 0
+        var keptTotal = 0
+        val out = ArrayList<LaserFrame>(laserFrames.size)
+        for (lf in laserFrames) {
+            val r = lf.pose.r; val t = lf.pose.t
+            val pts = lf.pointsCamM
+            val n = pts.size / 3
+            totalPts += n
+            val keptPts = FloatArray(pts.size)
+            var kept = 0
+            for (i in 0 until n) {
+                val px = pts[i * 3].toDouble()
+                val py = pts[i * 3 + 1].toDouble()
+                val pz = pts[i * 3 + 2].toDouble()
+                val dx = px - t[0]; val dy = py - t[1]; val dz = pz - t[2]
+                val wx = r[0] * dx + r[3] * dy + r[6] * dz
+                val wy = r[1] * dx + r[4] * dy + r[7] * dz
+                val wz = r[2] * dx + r[5] * dy + r[8] * dz
+                if (!wx.isFinite() || !wy.isFinite() || !wz.isFinite()) continue
+                if (isPointInMaskForeground(wx, wy, wz, views, intr)) {
+                    keptPts[kept * 3] = pts[i * 3]
+                    keptPts[kept * 3 + 1] = pts[i * 3 + 1]
+                    keptPts[kept * 3 + 2] = pts[i * 3 + 2]
+                    kept++
+                }
+            }
+            if (kept > 0) {
+                keptTotal += kept
+                out += lf.copy(pointsCamM = if (kept == n) keptPts else keptPts.copyOf(kept * 3))
+            }
+        }
+        val minRequired = max(50, totalPts / 20)
+        if (keptTotal < minRequired) {
+            runCatching {
+                Log.w(TAG, "Laser mask filter kept only $keptTotal / $totalPts pts; keeping unmasked laser")
+            }
+            return laserFrames to false
+        }
+        runCatching {
+            Log.i(TAG, "Mask filter kept $keptTotal / $totalPts laser points across ${views.size} views")
+        }
+        return out to true
+    }
+
+    /**
+     * Scores how strongly an RGB pixel looks contaminated by a red or green line laser stripe
+     * (0 = clean natural scene pixel, higher = stronger laser saturation or blown-out white core).
+     */
+    fun laserGlareScore(rgb: Int): Int {
+        val r = (rgb shr 16) and 0xFF
+        val g = (rgb shr 8) and 0xFF
+        val b = rgb and 0xFF
+        val redEx = r - max(g, b)
+        val greenEx = g - max(r, b)
+        val chroma = max(0, max(redEx, greenEx) - 45)
+        val whiteCore = if (r >= 246 && g >= 246 && b >= 246) 120 else 0
+        return chroma + whiteCore
+    }
+
+    /** Picks the cleanest (lowest laser glare) RGB pixel across candidate views observing the 3D point. */
+    fun pickCleanestRgb(candidates: IntArray): Int {
+        if (candidates.isEmpty()) return 0xD8D8D8
+        var bestRgb = candidates[0]
+        var bestScore = laserGlareScore(bestRgb)
+        for (i in 1 until candidates.size) {
+            val rgb = candidates[i]
+            val score = laserGlareScore(rgb)
+            if (score < bestScore) {
+                bestScore = score
+                bestRgb = rgb
+                if (bestScore == 0) break
+            }
+        }
+        return bestRgb
+    }
+
     /** Runs full Laser + Dense MVS post-processing and exports STL, mesh PLY, and merged cloud. */
     fun fuse(
         scan: Scan,
         splatsDir: File,
-        preferredVoxelMm: Float = 1.0f,
+        preferredVoxelMm: Float = 0.5f,
         onProgress: (Float, String) -> Unit = { _, _ -> },
     ): Result {
         onProgress(0.05f, "Loading bundle-adjusted poses…")
@@ -746,8 +888,8 @@ object LaserMvsFusion {
             ?: error("Missing camera intrinsics for scan")
 
         onProgress(0.15f, "Reading dense MVS point cloud…")
-        val rawDense = readParallaxPly(scan.dense)
-            ?: readParallaxPly(scan.sparse)
+        val rawDense = readParallaxPly(scan.dense, maxPoints = 1_200_000)
+            ?: readParallaxPly(scan.sparse, maxPoints = 1_200_000)
             ?: error("Missing dense.ply and sparse.ply")
 
         onProgress(0.28f, "Aligning laser frames with BA poses…")
@@ -765,11 +907,14 @@ object LaserMvsFusion {
             rawDense.copy(xyzNxyz = arr)
         } else rawDense
 
-        onProgress(0.40f, "Applying object masks…")
-        val (filteredDense, maskFiltered) = filterByMasks(scan, scaledDense, poses, intr, laserScale)
-        val laserFrames = if (unscaledLaser.isNotEmpty()) {
+        onProgress(0.40f, "Applying U2Net masks to MVS & laser…")
+        val maskViews = loadMaskViews(scan, poses, laserScale, maxViews = 16)
+        val (filteredDense, denseMasked) = filterByMasks(scan, scaledDense, poses, intr, laserScale, maskViews)
+        val scaledLaser = if (unscaledLaser.isNotEmpty()) {
             if (abs(laserScale - 1.0) > 1e-4) loadBaLaserFramesTyped(scan, poses, laserScale) else unscaledLaser
         } else emptyList()
+        val (laserFrames, laserMasked) = filterLaserFramesByMasks(scaledLaser, maskViews, intr)
+        val maskFiltered = denseMasked || laserMasked
 
         val exports = File(scan.dir, "exports").apply { mkdirs() }
         var laserRefinedPly: File? = null
@@ -777,14 +922,37 @@ object LaserMvsFusion {
         val worldLaserRgb = ArrayList<Byte>()
 
         if (laserFrames.isNotEmpty()) {
-            onProgress(0.50f, "Re-projecting ${laserFrames.size} laser frames…")
-            val bitmaps = HashMap<String, Bitmap?>()
+            onProgress(0.50f, "Re-projecting ${laserFrames.size} laser frames (clean HD RGB)…")
+            // Bounded 6-bitmap LRU cache in RGB_565 so 80 high-res 2048x1536+ stills never OOM.
+            val maxCachedBitmaps = 6
+            val bitmaps = object : LinkedHashMap<String, Bitmap?>(maxCachedBitmaps + 2, 0.75f, true) {
+                override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Bitmap?>?): Boolean {
+                    if (size > maxCachedBitmaps) {
+                        eldest?.value?.recycle()
+                        return true
+                    }
+                    return false
+                }
+            }
+            fun loadRgb565(file: File): Bitmap? {
+                val path = file.path
+                if (bitmaps.containsKey(path)) return bitmaps[path]
+                val opts = BitmapFactory.Options().apply { inPreferredConfig = Bitmap.Config.RGB_565 }
+                val decoded = runCatching { BitmapFactory.decodeFile(path, opts) }.getOrNull()
+                bitmaps[path] = decoded
+                return decoded
+            }
+            val rgbScratch = IntArray(3)
             for (lf in laserFrames) {
                 val r = lf.pose.r; val t = lf.pose.t
-                val bmp = lf.keyframeFile?.let { kf ->
-                    bitmaps.getOrPut(kf.path) { runCatching { BitmapFactory.decodeFile(kf.path) }.getOrNull() }
+                val sources = lf.colorSources.ifEmpty {
+                    val f = lf.keyframeFile; val p = lf.keyframePose
+                    if (f != null && p != null) listOf(ColorSource(f, p)) else emptyList()
                 }
-                val kp = lf.keyframePose
+                val loadedSources = sources.mapNotNull { src ->
+                    val b = if (src.file.isFile) loadRgb565(src.file) else null
+                    if (b != null) src.pose to b else null
+                }
                 val pts = lf.pointsCamM
                 val n = pts.size / 3
                 for (i in 0 until n) {
@@ -797,24 +965,30 @@ object LaserMvsFusion {
                     val wz = (r[2] * dx + r[5] * dy + r[8] * dz).toFloat()
                     if (!wx.isFinite() || !wy.isFinite() || !wz.isFinite()) continue
                     worldLaserXyz.add(wx); worldLaserXyz.add(wy); worldLaserXyz.add(wz)
-                    var rgbInt = 0xD8D8D8
-                    if (bmp != null && kp != null) {
+                    var sampledCount = 0
+                    for ((kp, bmp) in loadedSources) {
                         val kr = kp.r; val kt = kp.t
                         val cz = kr[6] * wx + kr[7] * wy + kr[8] * wz + kt[2]
-                        if (cz > 0.02) {
-                            val cx = kr[0] * wx + kr[1] * wy + kr[2] * wz + kt[0]
-                            val cy = kr[3] * wx + kr[4] * wy + kr[5] * wz + kt[1]
-                            val u = ((intr.fx * cx / cz + intr.cx) * bmp.width / max(1, intr.width)).roundToInt()
-                            val v = ((intr.fy * cy / cz + intr.cy) * bmp.height / max(1, intr.height)).roundToInt()
-                            if (u in 0 until bmp.width && v in 0 until bmp.height) rgbInt = bmp.getPixel(u, v)
+                        if (cz <= 0.02) continue
+                        val cx = kr[0] * wx + kr[1] * wy + kr[2] * wz + kt[0]
+                        val cy = kr[3] * wx + kr[4] * wy + kr[5] * wz + kt[1]
+                        val u = ((intr.fx * cx / cz + intr.cx) * bmp.width / max(1, intr.width)).roundToInt()
+                        val v = ((intr.fy * cy / cz + intr.cy) * bmp.height / max(1, intr.height)).roundToInt()
+                        if (u in 0 until bmp.width && v in 0 until bmp.height) {
+                            rgbScratch[sampledCount++] = bmp.getPixel(u, v)
+                            if (sampledCount == rgbScratch.size) break
                         }
                     }
+                    val rgbInt = if (sampledCount > 0) {
+                        pickCleanestRgb(if (sampledCount == rgbScratch.size) rgbScratch else rgbScratch.copyOf(sampledCount))
+                    } else 0xD8D8D8
                     worldLaserRgb.add(((rgbInt shr 16) and 0xFF).toByte())
                     worldLaserRgb.add(((rgbInt shr 8) and 0xFF).toByte())
                     worldLaserRgb.add((rgbInt and 0xFF).toByte())
                 }
             }
             for (b in bitmaps.values) b?.recycle()
+            bitmaps.clear()
             if (worldLaserXyz.isNotEmpty()) {
                 val outLaser = File(exports, "laser-ba-refined.ply")
                 writeColoredCloudPly(outLaser, worldLaserXyz, worldLaserRgb, toMm = true)
@@ -835,18 +1009,18 @@ object LaserMvsFusion {
         val previewSplat = File(splatsDir.apply { mkdirs() }, "fused-${scan.name}.splat")
         val splatOk = runCatching { SplatExporter.convert(cloudPly, previewSplat, voxelMm = 0f) > 0 }.getOrDefault(false)
 
-        // Choose voxel size that fits the object cleanly inside 131,072 sparse 8^3 blocks (~1.0 mm up to ~45 cm).
+        // Choose voxel size that fits the masked object cleanly inside 262,144 sparse 8^3 blocks (0.5 mm up to ~30 cm).
         val spanM = robustSpanMetres(filteredDense, worldLaserXyz)
-        val voxelMm = max(preferredVoxelMm, (spanM * 1000.0 / 450.0).toFloat()).coerceIn(0.75f, 12.0f)
+        val voxelMm = max(preferredVoxelMm, (spanM * 1000.0 / 600.0).toFloat()).coerceIn(0.4f, 6.0f)
         val voxelM = voxelMm * 0.001f
         val maxDepthM = max(4.0, spanM * 3.0)
 
-        onProgress(0.70f, "Fusing into native TSDF (${String.format("%.1f", voxelMm)} mm voxels)…")
+        onProgress(0.70f, "Fusing into native TSDF (${String.format("%.2f", voxelMm)} mm voxels)…")
         val stlFile = File(exports, "fused-mesh.stl")
         val meshPlyFile = File(exports, "fused-mesh.ply")
         var triangles = 0
         if (NativeLiveTsdf.available) {
-            val handle = NativeLiveTsdf.nativeCreate(voxelM, voxelM * 4.0f, 131072, maxDepthM)
+            val handle = NativeLiveTsdf.nativeCreate(voxelM, voxelM * 4.0f, 262144, maxDepthM)
             try {
                 // Pass 1: BA-tightened laser sweeps (geometry authority, high weight = 12).
                 for (lf in laserFrames) {
@@ -996,6 +1170,7 @@ object LaserMvsFusion {
                 keyframeFile = resolved.colorFile.takeIf { it.isFile },
                 keyframePose = resolved.colorPose,
                 vioAnchored = resolved.vioAnchored,
+                colorSources = resolved.colorSources.filter { it.file.isFile },
             )
         }
         return result

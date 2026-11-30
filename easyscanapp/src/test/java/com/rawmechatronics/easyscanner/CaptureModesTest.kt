@@ -146,5 +146,22 @@ class CaptureModesTest {
         assertTrue(res.plyFile.isFile && res.plyFile.length() > 60L)
         assertNotNull(res.splatName)
         assertTrue(File(filesDir, "splats/${res.splatName}").isFile)
+        assertTrue("default laser-only voxel should be <= 0.6 mm for small scan", res.voxelMm <= 0.6f)
+    }
+
+    @Test
+    fun fusionHdSessionWritesFusedManifestAndCountsSplatPhotos() {
+        val dir = tmp.newFolder("fusion-hd-session")
+        val session = SplatCaptureSession(dir, maxPhotos = 80)
+        val fakeJpeg = byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte(), 0xD9.toByte())
+        session.recordStill(Still(fakeJpeg, 1_000_000_000L, 2048, 1536), null)
+        session.recordStill(Still(fakeJpeg, 2_000_000_000L, 2048, 1536), null)
+        val manifest = session.writeManifest("0", mode = "fused")
+        assertTrue(manifest.isFile)
+        val json = manifest.readText()
+        assertTrue(json.contains("\"mode\": \"fused\""))
+        assertTrue(json.contains("\"width\": 2048"))
+        assertTrue(json.contains("\"height\": 1536"))
+        assertEquals(2, SessionExport.photoCount(dir))
     }
 }

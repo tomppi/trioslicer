@@ -347,7 +347,8 @@ class PipelineActivity : ComponentActivity() {
                     )
             }
         val incomingSplatOnly = intent?.getBooleanExtra(EXTRA_SPLAT_ONLY, false) == true ||
-            (incomingSession != null && File(incomingSession, "splat_session.json").isFile)
+            (incomingSession != null && File(incomingSession, "splat_session.json").isFile &&
+                !File(incomingSession, "frames.csv").isFile)
         launchedFromEasyScanner = incomingSession != null
         if (incomingSession != null) {
             state.value = state.value.copy(
@@ -1778,9 +1779,10 @@ class PipelineActivity : ComponentActivity() {
                             }
                             ScanKind.FUSED -> {
                                 resumeScan(it.scan)
+                                val resTag = if (it.imageWidth > 0 && it.imageHeight > 0) " · ${it.imageWidth}×${it.imageHeight}" else ""
                                 state.value = state.value.copy(
                                     scanKind = ScanKind.FUSED,
-                                    status = "Fusion session ready (${it.images} frames, ${it.laserFrames} laser)",
+                                    status = "HD Fusion ready (${it.images} photos$resTag, ${it.laserFrames} laser)",
                                     detail = "Auto mask object or press Skip masks to run BA + Dense MVS + Laser Fusion",
                                 )
                             }
@@ -2231,7 +2233,7 @@ class PipelineActivity : ComponentActivity() {
                             modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
                             horizontalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
-                            for (preset in listOf(1.0f, 1.5f, 2.0f)) {
+                            for (preset in listOf(0.5f, 1.0f, 1.5f)) {
                                 val selected = kotlin.math.abs(s.fusionVoxelMm - preset) < 0.05f
                                 if (selected) {
                                     Button(
@@ -2247,7 +2249,7 @@ class PipelineActivity : ComponentActivity() {
                             }
                         }
                         SettingsNumber("Fusion voxel (mm)", s.fusionVoxelMm) { v ->
-                            s = s.copy(fusionVoxelMm = v.coerceIn(0.75f, 6.0f))
+                            s = s.copy(fusionVoxelMm = v.coerceIn(0.4f, 6.0f))
                         }
                     }
 

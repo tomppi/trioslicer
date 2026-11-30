@@ -4,15 +4,15 @@ import android.content.Context
 
 /** User-tunable pipeline settings: Parallax SfM + U2Net NPU masking + Cross3DGS training. */
 data class PipelineSettings(
-    val sfmFeatureSide: Int = 1280,
-    val sfmMaxFeatures: Int = 4000,
+    val sfmFeatureSide: Int = 1600,
+    val sfmMaxFeatures: Int = 6000,
     val sfmMatchWindow: Int = 10,
     val sfmRatio: Float = 0.8f,
     val sfmMaxReproj: Float = 4f,
     val sfmMinTriAngle: Float = 1.5f,
     val sfmDense: Boolean = true,
-    val sfmDenseMaxSide: Int = 960,
-    val sfmDenseMaxImages: Int = 48,
+    val sfmDenseMaxSide: Int = 1280,
+    val sfmDenseMaxImages: Int = 64,
     val sfmRollingShutter: Boolean = false,
     /** Experimental: enable optical image stabilisation while capturing. */
     val ois: Boolean = false,
@@ -20,7 +20,7 @@ data class PipelineSettings(
     // Cross3DGS Vulkan trainer parameters.
     val trainSteps: Int = 4_000,
     val maxSplats: Int = 300_000,
-    val maxResolution: Int = 640,
+    val maxResolution: Int = 960,
     val shDegree: Int = 3,
     /** When true, U2Net masks composite background pixels to pure black for Cross3DGS. */
     val useMasks: Boolean = true,
@@ -37,7 +37,7 @@ data class PipelineSettings(
     val maskGuidedRadius: Int = 8,
     val maskClosePx: Int = 3,
     /** Target TSDF voxel size (mm) for post-process Laser + Dense MVS STL fusion. */
-    val fusionVoxelMm: Float = 1.0f,
+    val fusionVoxelMm: Float = 0.5f,
 ) {
     companion object {
         private const val PREFS = "pipeline_settings"
@@ -73,7 +73,7 @@ data class PipelineSettings(
                 maskThreshold = p.getFloat("maskThreshold", d.maskThreshold),
                 maskGuidedRadius = p.getInt("maskGuidedRadius", d.maskGuidedRadius),
                 maskClosePx = p.getInt("maskClosePx", d.maskClosePx),
-                fusionVoxelMm = p.getFloat("fusionVoxelMm", d.fusionVoxelMm).coerceIn(0.75f, 6.0f),
+                fusionVoxelMm = p.getFloat("fusionVoxelMm", d.fusionVoxelMm).coerceIn(0.4f, 6.0f),
             )
         }
     }
@@ -107,7 +107,7 @@ data class PipelineSettings(
             .putFloat("maskThreshold", maskThreshold)
             .putInt("maskGuidedRadius", maskGuidedRadius)
             .putInt("maskClosePx", maskClosePx)
-            .putFloat("fusionVoxelMm", fusionVoxelMm.coerceIn(0.75f, 6.0f))
+            .putFloat("fusionVoxelMm", fusionVoxelMm.coerceIn(0.4f, 6.0f))
             .apply()
     }
 }

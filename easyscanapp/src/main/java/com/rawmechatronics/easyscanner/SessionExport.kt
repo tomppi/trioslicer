@@ -35,7 +35,11 @@ object SessionExport {
             .filter { it.isDirectory && it != except && !File(it, MARKER).exists() && contents(it).isNotEmpty() }
             .sortedBy { it.name }
 
-    fun photoCount(dir: File) = File(dir, "photos").listFiles { f -> f.name.endsWith(".jpg") && !f.name.startsWith(".") }?.size ?: 0
+    fun photoCount(dir: File): Int {
+        val splatCount = File(dir, "splat_photos").listFiles { f -> f.name.endsWith(".jpg") && !f.name.startsWith(".") }?.size ?: 0
+        val legacyCount = File(dir, "photos").listFiles { f -> f.name.endsWith(".jpg") && !f.name.startsWith(".") }?.size ?: 0
+        return splatCount + legacyCount
+    }
 
     private fun contents(dir: File) = dir.walkTopDown()
         .filter { it.isFile && !it.name.startsWith(".") && !it.name.endsWith(".tmp") && it.name != MARKER }

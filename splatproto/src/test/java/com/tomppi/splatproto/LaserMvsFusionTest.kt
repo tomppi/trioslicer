@@ -366,4 +366,108 @@ class LaserMvsFusionTest {
         assertEquals(0.06, c[1], 1e-5)
         assertEquals(0.0, c[2], 1e-5)
     }
+
+    @Test
+    fun filterLaserFramesByMasksRemovesBackgroundLaserAndKeepsObject() {
+        val intr = Intrinsics(100, 100, 100.0, 100.0, 50.0, 50.0, 0.0, 0.0, 0.0, 0.0, 0.0, true)
+        val identity = poseFromCentreAndYawZ(0.0, 0.0, 0.0, 0.0)
+        // Mask with foreground circle/box at centre x in [30..70], y in [30..70].
+        val mask = ByteArray(100 * 100) { idx ->
+            val x = idx % 100
+            val y = idx / 100
+            if (x in 30..70 && y in 30..70) 1 else 0
+        }
+        val views = listOf(LaserMvsFusion.MaskView(identity, mask, 100, 100))
+
+        // Build 60 foreground points (u=50, v=50 => x=0, y=0, z=0.5) and 40 background desk points (u=10, v=50 => x=-0.2, y=0, z=0.5).
+        val pts = FloatArray((60 + 40) * 3)
+        for (i in 0 until 60) {
+            pts[i * 3] = 0.0f
+            pts[i * 3 + 1] = 0.0f
+            pts[i * 3 + 2] = 0.5f
+        }
+        for (i in 60 until 100) {
+            pts[i * 3] = -0.2f
+            pts[i * 3 + 1] = 0.0f
+            pts[i * 3 + 2] = 0.5f
+        }
+        val lf = LaserMvsFusion.LaserFrame(0, 1_000_000L, identity, pts, null, identity)
+        val (filtered, applied) = LaserMvsFusion.filterLaserFramesByMasks(listOf(lf), views, intr)
+        assertTrue("mask filter must be applied when foreground points survive", applied)
+        assertEquals(1, filtered.size)
+        assertEquals(60, filtered[0].pointsCamM.size / 3)
+    }
+
+    @Test
+    fun pickCleanestRgbAvoidsRedAndGreenLaserGlareAndWhiteCore() {
+        val redLaser = 0xFF1A14
+        val greenLaser = 0x18FF20
+        val blownWhite = 0xFFFFFF
+        val naturalWood = 0x8A6C52
+
+        assertTrue(LaserMvsFusion.laserGlareScore(redLaser) > 150)
+        assertTrue(LaserMvsFusion.laserGlareScore(greenLaser) > 150)
+        assertTrue(LaserMvsFusion.laserGlareScore(blownWhite) >= 120)
+        assertEquals(0, LaserMvsFusion.laserGlareScore(naturalWood))
+        assertEquals(naturalWood, LaserMvsFusion.pickCleanestRgb(intArrayOf(redLaser, blownWhite, naturalWood)))
+        assertEquals(naturalWood, LaserMvsFusion.pickCleanestRgb(intArrayOf(greenLaser, naturalWood, redLaser)))
+    }
+
+    @Test
+    fun loadBaLaserFramesBridgesWide150FrameGapBetweenHdStills() {
+        val scanDir = tmp.newFolder("scan-hd-wide-gap")
+        val sparseDir = File(scanDir, "sparse/0").apply { mkdirs() }
+        val imagesDir = File(scanDir, "images").apply { mkdirs() }
+        val hybridLaserDir = File(scanDir, "hybrid/laser").apply { mkdirs() }
+
+        File(imagesDir, "s0000.jpg").writeBytes(byteArrayOf(1, 2, 3))
+        File(imagesDir, "s0001.jpg").writeBytes(byteArrayOf(1, 2, 3))
+        File(sparseDir, "cameras.txt").writeText("1 PINHOLE 2048 1536 1600 1600 1024 768\n")
+        File(sparseDir, "images.txt").writeText(
+            "1 1 0 0 0 0 0 0 1 s0000.jpg\n\n" +
+                "2 1 0 0 0 -0.2 0 0 1 s0001.jpg\n\n",
+        )
+        val f75 = File(hybridLaserDir, "f00075.f32")
+        val lbb = ByteBuffer.allocate(12).order(ByteOrder.LITTLE_ENDIAN)
+        lbb.putFloat(0f); lbb.putFloat(0f); lbb.putFloat(400f)
+        f75.writeBytes(lbb.array())
+
+        val ba0 = poseFromCentreAndYawZ(0.0, 0.0, 0.0, 0.0)
+        val ba75 = poseFromCentreAndYawZ(0.10, 0.04, 0.0, 0.0)
+        val ba150 = poseFromCentreAndYawZ(0.20, 0.0, 0.0, 0.0)
+
+        val hybridJson = JSONObject()
+            .put(
+                "images",
+                JSONArray()
+                    .put(JSONObject().put("file", "s0000.jpg").put("frame", 0).put("sensor_timestamp_ns", 1_000_000_000L).put("vio_pose16", poseToRowMajor16(ba0)))
+                    .put(JSONObject().put("file", "s0001.jpg").put("frame", 150).put("sensor_timestamp_ns", 6_000_000_000L).put("vio_pose16", poseToRowMajor16(ba150))),
+            )
+            .put(
+                "laser_frames",
+                JSONArray()
+                    .put(JSONObject().put("frame", 75).put("sensor_timestamp_ns", 3_500_000_000L).put("laser", "hybrid/laser/f00075.f32").put("vio_pose16", poseToRowMajor16(ba75))),
+            )
+        File(scanDir, "hybrid/hybrid.json").writeText(hybridJson.toString())
+
+        val poses = LaserMvsFusion.readColmapPoses(File(sparseDir, "images.txt"))!!
+        val frames = LaserMvsFusion.loadBaLaserFramesTyped(Scan(scanDir), poses, scale = 1.0, vioToPoseScale = 1.0)
+        assertEquals("wide 150-frame gap between HD stills must still resolve laser frame", 1, frames.size)
+        assertTrue(frames[0].vioAnchored)
+        assertEquals(2, frames[0].colorSources.size)
+        val c = frames[0].pose.centre()
+        assertEquals(0.10, c[0], 1e-5)
+        assertEquals(0.04, c[1], 1e-5)
+    }
+
+    @Test
+    fun pipelineSettingsDefaultsUseMaximumQualitySpec() {
+        val s = PipelineSettings()
+        assertEquals(1600, s.sfmFeatureSide)
+        assertEquals(6000, s.sfmMaxFeatures)
+        assertEquals(1280, s.sfmDenseMaxSide)
+        assertEquals(64, s.sfmDenseMaxImages)
+        assertEquals(960, s.maxResolution)
+        assertEquals(0.5f, s.fusionVoxelMm, 1e-6f)
+    }
 }

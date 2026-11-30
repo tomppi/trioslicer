@@ -33,7 +33,13 @@ object EasyScanImport {
     fun import(ctx: Context, sessionDir: File): Result {
         val splatManifest = File(sessionDir, "splat_session.json")
         if (splatManifest.isFile) {
-            return importSplatOnly(ctx, sessionDir, splatManifest)
+            val hybrid = HybridSession.load(sessionDir)
+            val hasLaser = hybrid.frames.any { it.laser != null && it.laserPoints > 0 }
+            return if (hasLaser) {
+                importHighResFused(ctx, sessionDir, splatManifest, hybrid)
+            } else {
+                importSplatOnly(ctx, sessionDir, splatManifest)
+            }
         }
         val sessionFile = sessionDir.resolve("session.json")
         val session = if (sessionFile.isFile) runCatching { JSONObject(sessionFile.readText()) }.getOrNull() else null
@@ -236,6 +242,136 @@ object EasyScanImport {
             laserFrames = laserFramesWithPoints,
             splatOnly = resolvedKind == ScanKind.SPLAT_ONLY,
             kind = resolvedKind,
+            imageWidth = intr.width,
+            imageHeight = intr.height,
+        )
+    }
+
+    /**
+     * Imports a high-resolution Fusion session containing BOTH Camera2 HD stills
+     * (`splat_session.json` + `splat_photos/`) AND full-rate 20-30 Hz laser sweeps
+     * (`frames.csv` + `laser/fNNNNN.f32`).
+     */
+    private fun importHighResFused(
+        ctx: Context,
+        sessionDir: File,
+        manifestFile: File,
+        hybrid: HybridSession,
+    ): Result {
+        val doc = JSONObject(manifestFile.readText())
+        val rawArr = doc.optJSONArray("images") ?: error("splat_session.json has no images")
+        val allEntries = ArrayList<JSONObject>(rawArr.length())
+        for (i in 0 until rawArr.length()) {
+            rawArr.optJSONObject(i)?.let { allEntries.add(it) }
+        }
+        if (allEntries.isEmpty()) error("No high-res photos in Fusion session")
+
+        val chosen = if (allEntries.size > MAX_SPLAT_KEYFRAMES) {
+            val out = ArrayList<JSONObject>(MAX_SPLAT_KEYFRAMES)
+            for (k in 0 until MAX_SPLAT_KEYFRAMES) {
+                val idx = ((k.toDouble() * (allEntries.size - 1)) / (MAX_SPLAT_KEYFRAMES - 1)).toInt()
+                out.add(allEntries[idx])
+            }
+            out
+        } else allEntries
+
+        val firstFile = chosen.firstNotNullOfOrNull { row ->
+            val rel = row.optString("file", "")
+            if (rel.isNotEmpty()) File(sessionDir, rel).takeIf { it.isFile && it.length() > 0L } else null
+        } ?: error("No readable JPEG files in Fusion session")
+        val jpegSize = probeJpeg(firstFile) ?: (doc.optInt("width", 1280) to doc.optInt("height", 960))
+
+        val (base, cameraId) = resolveSplatIntrinsics(ctx, doc, jpegSize)
+        val intr = if (base.width > 0 && base.height > 0 &&
+            (jpegSize.first != base.width || jpegSize.second != base.height)
+        ) {
+            val sx = jpegSize.first.toDouble() / base.width
+            val sy = jpegSize.second.toDouble() / base.height
+            Intrinsics(
+                jpegSize.first, jpegSize.second,
+                base.fx * sx, base.fy * sy,
+                (base.cx + 0.5) * sx - 0.5, (base.cy + 0.5) * sy - 0.5,
+                base.k1, base.k2, base.p1, base.p2, base.k3, base.calibrated,
+            )
+        } else base
+
+        val sessionFile = sessionDir.resolve("session.json")
+        val session = if (sessionFile.isFile) runCatching { JSONObject(sessionFile.readText()) }.getOrNull() else null
+
+        val scan = ScanStore.create(ctx)
+        val images = ArrayList<ScanImage>(chosen.size)
+        val hybridRows = ArrayList<JSONObject>(chosen.size)
+        var skipped = 0
+        val ldir = File(scan.dir, "hybrid/laser").apply { mkdirs() }
+
+        for (row in chosen) {
+            val rel = row.optString("file", "")
+            if (rel.isEmpty()) { skipped++; continue }
+            val src = File(sessionDir, rel)
+            if (!src.isFile || src.length() == 0L) { skipped++; continue }
+            val name = src.name
+            val dst = File(scan.imagesDir, name)
+            if (!dst.exists()) linkOrCopy(src, dst)
+            val ts = row.optLong("sensor_timestamp_ns", 0L)
+            val stillVio = parsePose16(row.optString("vio_pose16", ""))
+            val near = hybrid.nearest(ts, toleranceNs = 250_000_000L)
+            val matchedVio = near?.frame?.vioPose ?: stillVio
+            images += ScanImage(name, 0, -1, floatArrayOf(0f, 1f, 0f), ts, 0L, 0, 0f, false, 0L, null, matchedVio)
+            var laserRel: String? = null
+            val nf = near?.frame
+            if (nf != null && nf.laser != null && nf.laserPoints > 0) {
+                val ldst = File(ldir, "f%05d.f32".format(nf.index))
+                if (!ldst.exists()) linkOrCopy(nf.laser, ldst)
+                laserRel = ldst.relativeTo(scan.dir).path.replace(File.separatorChar, '/')
+            }
+            hybridRows += JSONObject()
+                .put("file", name)
+                .put("sensor_timestamp_ns", nf?.timestampNs ?: ts)
+                .put("frame", nf?.index ?: -1)
+                .put("time_gap_ns", near?.gapNs ?: 0L)
+                .put("laser", laserRel ?: JSONObject.NULL)
+                .put("laser_points", nf?.laserPoints ?: 0)
+                .put("board_pose16", nf?.boardPose?.joinToString(" ") ?: JSONObject.NULL)
+                .put("vio_pose16", matchedVio?.joinToString(" ") ?: JSONObject.NULL)
+                .put("image_pose16", nf?.boardPose?.joinToString(" ") ?: JSONObject.NULL)
+        }
+        if (images.isEmpty()) error("No readable high-res photos in Fusion session")
+
+        val laserRows = ArrayList<JSONObject>(hybrid.frames.size)
+        var laserFramesWithPoints = 0
+        for (f in hybrid.frames) {
+            var laserRel: String? = null
+            if (f.laser != null && f.laserPoints > 0) {
+                val ldst = File(ldir, "f%05d.f32".format(f.index))
+                if (!ldst.exists()) linkOrCopy(f.laser, ldst)
+                laserRel = ldst.relativeTo(scan.dir).path.replace(File.separatorChar, '/')
+                laserFramesWithPoints++
+            }
+            laserRows += JSONObject()
+                .put("frame", f.index)
+                .put("sensor_timestamp_ns", f.timestampNs)
+                .put("laser", laserRel ?: JSONObject.NULL)
+                .put("laser_points", f.laserPoints)
+                .put("board_pose16", f.boardPose?.joinToString(" ") ?: JSONObject.NULL)
+                .put("vio_pose16", f.vioPose?.joinToString(" ") ?: JSONObject.NULL)
+        }
+
+        val cam = ScanCamera(0, "EasyScanner HD Fusion", cameraId, null, 0, intr, null)
+        scan.write(listOf(cam), images)
+        val meta = JSONObject(scan.meta.readText())
+        meta.put("source", "easyscan_fused_hd")
+        meta.put("mode", ScanKind.FUSED.wire)
+        meta.put("sourceSession", sessionDir.name)
+        session?.optJSONObject("board")?.let { meta.put("board", it) }
+        scan.meta.writeText(meta.toString(1))
+        writeHybridSidecar(scan, sessionDir, hybrid, hybridRows, laserRows)
+        return Result(
+            scan = scan,
+            images = images.size,
+            skipped = skipped,
+            laserFrames = laserFramesWithPoints,
+            splatOnly = false,
+            kind = ScanKind.FUSED,
             imageWidth = intr.width,
             imageHeight = intr.height,
         )
