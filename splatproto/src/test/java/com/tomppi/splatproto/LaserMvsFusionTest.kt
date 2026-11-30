@@ -146,17 +146,18 @@ class LaserMvsFusionTest {
         assertTrue(LaserInit.build(Scan(scanDir), initPly))
         assertTrue(initPly.isFile && initPly.length() > 100L)
 
-        // Verify LaserInit -> Cross3dgsCheckpoint round-trip places frame 5's point at world (0.1, 0.0, 0.5).
+        // Verify LaserInit -> Cross3dgsCheckpoint round-trip includes 1 laser + 3 dense MVS points,
+        // placing frame 5's laser point at world (0.1, 0.0, 0.5).
         val chk = File(scanDir, "init.d3gs")
         assertTrue(Cross3dgsCheckpoint.fromPly(initPly, chk))
-        assertEquals(1, Cross3dgsCheckpoint.readCount(chk))
+        assertEquals(4, Cross3dgsCheckpoint.readCount(chk))
         val cb = ByteBuffer.wrap(chk.readBytes()).order(ByteOrder.LITTLE_ENDIAN)
-        // Header is 16 bytes (magic, version, count, sh_degree); first Gaussian mean (x, y, z, pad) is at offset 16.
+        // Header is 16 bytes; first Gaussian mean (laser point: x, y, z, pad) is at offset 16.
         assertEquals(0.1f, cb.getFloat(16), 1e-4f)
         assertEquals(0.0f, cb.getFloat(20), 1e-4f)
         assertEquals(0.5f, cb.getFloat(24), 1e-4f)
-        // And linear scale (0.0015 m) sits in scales_opacity right after means (offset 32).
-        assertEquals(0.0015f, cb.getFloat(32), 1e-5f)
+        // Tight laser linear scale (0.0012 m) sits in scales_opacity right after 4 means (offset 16 + 4*16 = 80).
+        assertEquals(0.0012f, cb.getFloat(80), 1e-5f)
     }
 
     @Test
@@ -238,10 +239,13 @@ class LaserMvsFusionTest {
         assertTrue(LaserInit.build(Scan(scanDir), initPly))
         val chk = File(scanDir, "init.d3gs")
         assertTrue(Cross3dgsCheckpoint.fromPly(initPly, chk))
-        assertEquals(count, Cross3dgsCheckpoint.readCount(chk))
+        // Combined seed includes both BA-scaled laser points AND dense MVS points.
+        assertEquals(count * 2, Cross3dgsCheckpoint.readCount(chk))
         val cb = ByteBuffer.wrap(chk.readBytes()).order(ByteOrder.LITTLE_ENDIAN)
-        // Z of first Gaussian must land at COLMAP's 0.25 (not metric 0.50)!
+        // Z of first Gaussian (laser) must land at COLMAP's 0.25 (not metric 0.50)!
         assertEquals(0.25f, cb.getFloat(24), 0.01f)
+        // Z of dense MVS Gaussian (index = count) also lands at COLMAP's 0.25!
+        assertEquals(0.25f, cb.getFloat(16 + count * 16 + 8), 0.01f)
     }
 
     private fun poseFromCentreAndYawZ(cx: Double, cy: Double, cz: Double, yawRad: Double): LaserMvsFusion.CameraPose {
@@ -469,5 +473,91 @@ class LaserMvsFusionTest {
         assertEquals(64, s.sfmDenseMaxImages)
         assertEquals(960, s.maxResolution)
         assertEquals(0.5f, s.fusionVoxelMm, 1e-6f)
+    }
+
+    @Test
+    fun readCross3dgsSurfelsExtractsMetricCameraOrientedSurfelsAndDropsFloaters() {
+        val splatPly = tmp.newFile("trained-splat.ply")
+        val validCount = 20
+        val transparentCount = 5
+        val giantCount = 3
+        val total = validCount + transparentCount + giantCount
+        val header = "ply\nformat binary_little_endian 1.0\n" +
+            "element vertex $total\n" +
+            "property float x\nproperty float y\nproperty float z\n" +
+            "property float scale_0\nproperty float scale_1\nproperty float scale_2\n" +
+            "property float rot_0\nproperty float rot_1\nproperty float rot_2\nproperty float rot_3\n" +
+            "property float opacity\n" +
+            "property float f_dc_0\nproperty float f_dc_1\nproperty float f_dc_2\n" +
+            "end_header\n"
+        val logTangent = kotlin.math.ln(0.002f) // 2 mm in COLMAP -> 4 mm at laserScale=2.0 (> 1.2 * 0.5 mm voxel)
+        val logNormal = kotlin.math.ln(0.0002f) // shortest axis is local Z
+        val logGiant = kotlin.math.ln(0.25f)    // 0.5 m at laserScale=2.0 -> rejected giant fog
+        val shRed = ((200f / 255f) - 0.5f) / 0.28209479f
+        val shGrn = ((100f / 255f) - 0.5f) / 0.28209479f
+        val shBlu = ((50f / 255f) - 0.5f) / 0.28209479f
+
+        FileOutputStream(splatPly).use { os ->
+            os.write(header.toByteArray(Charsets.US_ASCII))
+            val bb = ByteBuffer.allocate(total * 14 * 4).order(ByteOrder.LITTLE_ENDIAN)
+            // 20 flat opaque Gaussians on a wall at COLMAP z = 0.25 (identity quat -> local +Z points away from cam)
+            for (i in 0 until validCount) {
+                val x = -0.05f + (i % 5) * 0.025f
+                val y = -0.04f + (i / 5) * 0.025f
+                bb.putFloat(x); bb.putFloat(y); bb.putFloat(0.25f)
+                bb.putFloat(logTangent); bb.putFloat(logTangent); bb.putFloat(logNormal)
+                bb.putFloat(1f); bb.putFloat(0f); bb.putFloat(0f); bb.putFloat(0f)
+                bb.putFloat(2.5f) // sigmoid(2.5) ~ 0.92
+                bb.putFloat(shRed); bb.putFloat(shGrn); bb.putFloat(shBlu)
+            }
+            // 5 transparent Gaussians -> must be dropped
+            for (i in 0 until transparentCount) {
+                bb.putFloat(0f); bb.putFloat(0f); bb.putFloat(0.25f)
+                bb.putFloat(logTangent); bb.putFloat(logTangent); bb.putFloat(logNormal)
+                bb.putFloat(1f); bb.putFloat(0f); bb.putFloat(0f); bb.putFloat(0f)
+                bb.putFloat(-4.0f) // sigmoid(-4) ~ 0.018
+                bb.putFloat(0f); bb.putFloat(0f); bb.putFloat(0f)
+            }
+            // 3 giant fog Gaussians -> must be dropped by scale filter
+            for (i in 0 until giantCount) {
+                bb.putFloat(0f); bb.putFloat(0f); bb.putFloat(0.25f)
+                bb.putFloat(logGiant); bb.putFloat(logGiant); bb.putFloat(logGiant)
+                bb.putFloat(1f); bb.putFloat(0f); bb.putFloat(0f); bb.putFloat(0f)
+                bb.putFloat(2.5f)
+                bb.putFloat(0f); bb.putFloat(0f); bb.putFloat(0f)
+            }
+            os.write(bb.array())
+        }
+
+        // Camera at origin looking along +Z (R = I, t = 0).
+        val camPose = LaserMvsFusion.CameraPose(
+            doubleArrayOf(1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0),
+            doubleArrayOf(0.0, 0.0, 0.0),
+            doubleArrayOf(1.0, 0.0, 0.0, 0.0),
+        )
+        val intr = Intrinsics(640, 480, 500.0, 500.0, 320.0, 240.0, 0.0, 0.0, 0.0, 0.0, 0.0, true)
+        val surfels = LaserMvsFusion.readCross3dgsSurfels(
+            splatPly = splatPly,
+            poses = mapOf("f0.jpg" to camPose),
+            intr = intr,
+            laserScale = 2.0,
+            maskViews = emptyList(),
+            voxelM = 0.0005f,
+        )
+        assertNotNull(surfels)
+        // Each of the 20 valid flat Gaussians expands into center + 4 tangent disk samples = 100 surfels.
+        assertEquals(validCount * 5, surfels!!.count)
+        assertTrue(surfels.hasNormals)
+        for (i in 0 until surfels.count) {
+            val z = surfels.xyzNxyz[i * 6 + 2]
+            val nz = surfels.xyzNxyz[i * 6 + 5]
+            // Metric Z = 0.25 * laserScale(2.0) = 0.50 m
+            assertEquals(0.50f, z, 1e-4f)
+            // Normal flipped to point outward toward the camera at origin (0, 0, 0) -> nz = -1
+            assertTrue("expected camera-facing normal nz < -0.95, got $nz", nz < -0.95f)
+        }
+        assertEquals(200, surfels.rgb[0].toInt() and 0xFF)
+        assertEquals(100, surfels.rgb[1].toInt() and 0xFF)
+        assertEquals(50, surfels.rgb[2].toInt() and 0xFF)
     }
 }

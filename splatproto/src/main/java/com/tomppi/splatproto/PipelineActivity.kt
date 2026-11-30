@@ -74,11 +74,11 @@ import java.util.Locale
 
 /**
  * Focused post-processing screen for EasyScanner captures:
- * U2Net NPU masking -> Parallax SfM + BA + Dense MVS -> Laser + MVS TSDF Fusion (STL/PLY)
- * and Cross3DGS Vulkan 3D Gaussian Splat training.
+ * U2Net NPU masking -> Parallax SfM + BA + Dense MVS -> unified All-in-One Fusion
+ * (Combined masked Laser + Dense MVS Cross3DGS training + Triple-Authority TSDF STL meshing).
  *
  * Launched for a specific raw capture (`EXTRA_EASYSCAN_SESSION`) or an already-imported scan
- * (`EXTRA_SCAN_DIR` + `EXTRA_ACTION` = `redo` | `fuse` | `train` | `export_pc`).
+ * (`EXTRA_SCAN_DIR` + `EXTRA_ACTION` = `redo` | `fuse_train` | `fuse` | `train` | `export_pc`).
  */
 class PipelineActivity : ComponentActivity() {
 
@@ -186,6 +186,10 @@ class PipelineActivity : ComponentActivity() {
                 lastScan = scan
                 scanDir = scan.dir
                 when (action) {
+                    ACTION_FUSE_TRAIN -> {
+                        openScanReady(scan)
+                        runUnifiedFusion(scan)
+                    }
                     ACTION_FUSE -> {
                         openScanReady(scan)
                         fuseAndMesh(scan)
@@ -255,7 +259,7 @@ class PipelineActivity : ComponentActivity() {
                         phase = "ready",
                         scanKind = kind,
                         progress = 1f,
-                        status = if (kind == ScanKind.FUSED) "Reconstructed — ready to Fuse & Mesh or Train Splat" else "Reconstructed — ready to train",
+                        status = if (kind == ScanKind.FUSED) "Reconstructed — ready for All-in-One Fusion" else "Reconstructed — ready to train",
                         detail = summary,
                         ply = existingSplat,
                         fusedStl = existingStl,
@@ -406,13 +410,12 @@ class PipelineActivity : ComponentActivity() {
                                 }
                             }
                             ScanKind.FUSED -> {
-                                Button(onClick = { lastScan?.let { fuseAndMesh(it) } }) { Text("Fuse & Mesh (STL)") }
-                                Button(onClick = { train() }) { Text("Train Splat") }
-                                s.ply?.let { plyPath ->
-                                    Button(onClick = { openSplat3DView(File(plyPath)) }) { Text("View Splat") }
-                                }
+                                Button(onClick = { lastScan?.let { runUnifiedFusion(it) } }) { Text("Fuse & Train") }
                                 s.fusedStl?.let { stlPath ->
                                     Button(onClick = { sendOrShareStl(stlPath) }) { Text(stlActionLabel) }
+                                }
+                                s.ply?.let { plyPath ->
+                                    Button(onClick = { openSplat3DView(File(plyPath)) }) { Text("View Splat") }
                                 }
                                 s.fusedCloudSplat?.let { splatName ->
                                     Button(onClick = { openCloudView(splatName) }) { Text("View Cloud") }
@@ -436,15 +439,28 @@ class PipelineActivity : ComponentActivity() {
                         Button(onClick = { finish() }) { Text("Done") }
                     }
                     "done" -> {
-                        s.ply?.let { plyPath ->
-                            Button(onClick = { openSplat3DView(File(plyPath)) }) { Text("Open 3D View") }
+                        s.fusedStl?.let { stlPath ->
+                            Button(onClick = { sendOrShareStl(stlPath) }) { Text(stlActionLabel) }
                         }
-                        Button(onClick = { train(null, warmStart = true) }) { Text("Refine splat") }
-                        if (s.hasMasks) {
-                            Button(onClick = { train(useMasksOverride = false) }) { Text("Retrain unmasked") }
+                        s.ply?.let { plyPath ->
+                            Button(onClick = { openSplat3DView(File(plyPath)) }) { Text("Open 3D Splat") }
+                        }
+                        s.fusedCloudSplat?.let { splatName ->
+                            Button(onClick = { openCloudView(splatName) }) { Text("View Cloud") }
                         }
                         if (s.scanKind == ScanKind.FUSED) {
-                            Button(onClick = { lastScan?.let { fuseAndMesh(it) } }) { Text("Fuse & Mesh (STL)") }
+                            Button(onClick = { lastScan?.let { runUnifiedFusion(it, warmStart = true) } }) { Text("Refine & Re-fuse") }
+                            Button(onClick = { lastScan?.let { fuseAndMesh(it) } }) { Text("Re-mesh STL") }
+                            if (s.hasMasks) {
+                                Button(onClick = { lastScan?.let { runUnifiedFusion(it, useMasksOverride = false) } }) {
+                                    Text("Retrain unmasked")
+                                }
+                            }
+                        } else {
+                            Button(onClick = { train(null, warmStart = true) }) { Text("Refine splat") }
+                            if (s.hasMasks) {
+                                Button(onClick = { train(useMasksOverride = false) }) { Text("Retrain unmasked") }
+                            }
                         }
                         lastScan?.let { scan ->
                             Button(onClick = { exportScanForPc(scan) }) { Text("Export PC (COLMAP)") }
@@ -717,7 +733,7 @@ class PipelineActivity : ComponentActivity() {
         }
         val readyDetail = when (kind) {
             ScanKind.SPLAT_ONLY -> "Ready to train Cross3DGS on ${scan.name}"
-            ScanKind.FUSED -> "Ready to fuse Laser + MVS (STL) or train Cross3DGS on ${scan.name}"
+            ScanKind.FUSED -> "Ready for All-in-One Fusion (Laser + Cross3DGS + TSDF STL) on ${scan.name}"
             ScanKind.LASER_ONLY -> "Laser cloud / STL exports for ${scan.name}"
         }
         state.value = state.value.copy(
@@ -809,7 +825,8 @@ class PipelineActivity : ComponentActivity() {
                 }
             } else {
                 val scanForInit = Scan(dir)
-                val laserPly = LaserInit.build(scanForInit, initTarget)
+                val initCap = (settings.maxSplats * 3 / 4).coerceIn(20_000, 300_000)
+                val laserPly = LaserInit.build(scanForInit, initTarget, maxGaussians = initCap, useMasks = useMasks)
                 val checkpoint = File(dir, "laser_init.chk")
                 val laserUsed = laserPly && Cross3dgsCheckpoint.fromPly(initTarget, checkpoint)
                 if (laserUsed) cross3dgsInit = checkpoint.absolutePath
@@ -866,6 +883,173 @@ class PipelineActivity : ComponentActivity() {
         }
     }
 
+    /**
+     * Unified All-in-One Fusion pipeline for `ScanKind.FUSED`:
+     *   1. Combined masked Laser + Dense MVS Cross3DGS initialization (or warm-start checkpoint)
+     *   2. Cross3DGS Vulkan GPU training -> photorealistic `<scan>-splat.ply`
+     *   3. Triple-Authority Native TSDF Dual Contouring (Laser weight 12 + MVS weight 2 +
+     *      trained Cross3DGS surfels weight 1) -> metric `fused-mesh.stl`, `fused-mesh.ply`,
+     *      and `fused-<scan>.splat`.
+     */
+    private fun runUnifiedFusion(
+        scan: Scan,
+        useMasksOverride: Boolean? = null,
+        warmStart: Boolean = false,
+    ) {
+        if (scan.kind() != ScanKind.FUSED) {
+            train(useMasksOverride, warmStart)
+            return
+        }
+        lastScan = scan
+        scanDir = scan.dir
+        val dir = scan.dir
+        val exports = File(dir, "exports").apply { mkdirs() }
+        val splatsDir = File(filesDir, "splats").apply { mkdirs() }
+        val useMasks = useMasksOverride ?: settings.useMasks
+        val steps = settings.trainSteps
+
+        state.value = state.value.copy(
+            phase = "training",
+            scanKind = ScanKind.FUSED,
+            progress = 0f,
+            status = "All-in-One Fusion (1/3): Seeding Laser + MVS…",
+            detail = "Preparing masked Laser + Dense MVS initialization for ${scan.name}",
+            fusedStl = null,
+            fusedCloudSplat = null,
+        )
+
+        scope.launch(Dispatchers.Default) {
+            // Stage 1: Combined masked Laser + MVS checkpoint (or warm start).
+            val initTarget = File(dir, "init.ply")
+            var cross3dgsInit = ""
+            if (warmStart) {
+                val nativeChk = File(exports, "checkpoint.d3gs")
+                    .takeIf { it.isFile && Cross3dgsCheckpoint.readCount(it) > 0 }
+                if (nativeChk != null) {
+                    cross3dgsInit = nativeChk.absolutePath
+                } else {
+                    val source = state.value.ply?.let { File(it) }?.takeIf {
+                        it.isFile && !it.name.startsWith("laser-") && !it.name.startsWith("fused-")
+                    } ?: File(exports, "splat.ply").takeIf { it.isFile }
+                    val warmChk = File(dir, "warm_init.d3gs")
+                    if (source != null && Cross3dgsCheckpoint.fromPly(source, warmChk)) {
+                        cross3dgsInit = warmChk.absolutePath
+                    }
+                }
+            } else {
+                val initCap = (settings.maxSplats * 3 / 4).coerceIn(20_000, 300_000)
+                val built = LaserInit.build(scan, initTarget, maxGaussians = initCap, useMasks = useMasks)
+                val checkpoint = File(dir, "laser_init.chk")
+                if (built && Cross3dgsCheckpoint.fromPly(initTarget, checkpoint)) {
+                    cross3dgsInit = checkpoint.absolutePath
+                }
+            }
+
+            // Stage 2: Train Cross3DGS on Vulkan GPU.
+            state.value = state.value.copy(
+                progress = 0.10f,
+                status = "All-in-One Fusion (2/3): Training Cross3DGS…",
+                detail = "Starting Vulkan GPU training ($steps steps)…",
+            )
+            dbg("unifiedFusion train steps=$steps res=${settings.maxResolution} useMasks=$useMasks sh=${settings.shDegree} strategy=${settings.densityStrategy}")
+            val trainResult = Cross3dgsTrainer.train(
+                dir,
+                exports,
+                cross3dgsInit,
+                settings,
+                useMasks,
+            ) { iter, total, loss, elapsedSec ->
+                if (iter % 100 == 0 || iter == total) {
+                    Log.i("Pipeline", String.format(Locale.US, "unified cross3dgs iter=%d/%d l1=%.4f t=%.1fs", iter, total, loss, elapsedSec))
+                }
+                val trainFrac = (iter.toFloat() / total.coerceAtLeast(1)).coerceIn(0f, 1f)
+                state.value = state.value.copy(
+                    progress = 0.10f + trainFrac * 0.62f,
+                    detail = String.format(Locale.US, "Cross3DGS: %d / %d · L1 %.4f (%.0fs)", iter, total, loss, elapsedSec),
+                )
+                true
+            }
+            if (trainResult.exitCode != 0) {
+                state.value = state.value.copy(
+                    phase = "error",
+                    status = "Cross3DGS training failed (code ${trainResult.exitCode})",
+                    detail = trainResult.message,
+                )
+                return@launch
+            }
+            val trainedPly = File(exports, "splat.ply").takeIf { it.isFile }
+                ?: exports.listFiles { f ->
+                    f.isFile && f.extension == "ply" &&
+                        !f.name.startsWith("laser-") && !f.name.startsWith("fused-")
+                }?.maxByOrNull { it.lastModified() }
+            if (trainedPly == null) {
+                state.value = state.value.copy(
+                    phase = "error",
+                    status = "Training finished without a PLY",
+                )
+                return@launch
+            }
+            val savedSplat = File(splatsDir, "${dir.name}-splat.ply")
+            trainedPly.copyTo(savedSplat, overwrite = true)
+
+            // Stage 3: Triple-Authority TSDF Dual Contouring (Laser + Dense MVS + Trained Cross3DGS).
+            state.value = state.value.copy(
+                progress = 0.72f,
+                status = "All-in-One Fusion (3/3): Meshing Laser + MVS + Splat…",
+                detail = "Fusing sharp laser sweeps with trained Cross3DGS surfels…",
+                ply = savedSplat.absolutePath,
+            )
+            val fuseRes = runCatching {
+                LaserMvsFusion.fuse(
+                    scan = scan,
+                    splatsDir = splatsDir,
+                    preferredVoxelMm = settings.fusionVoxelMm,
+                    splatPly = trainedPly,
+                ) { fraction, msg ->
+                    state.value = state.value.copy(
+                        progress = 0.72f + fraction * 0.28f,
+                        detail = msg,
+                    )
+                }
+            }
+            withContext(Dispatchers.Main) {
+                fuseRes.onSuccess { out ->
+                    val parts = ArrayList<String>(8)
+                    if (out.triangles > 0) parts += "${out.triangles} tris (${String.format(Locale.US, "%.2g", out.voxelMm)} mm)"
+                    if (out.laserPoints > 0) parts += "${out.laserPoints} laser"
+                    if (out.mvsPoints > 0) parts += "${out.mvsPoints} MVS"
+                    if (out.splatPoints > 0) parts += "${out.splatPoints} splat surfels"
+                    if (out.laserPoints > 0) parts += String.format(Locale.US, "scale %.3fx", out.laserScale)
+                    if (out.maskFiltered) parts += "masked"
+                    val stlPath = out.stlFile.takeIf { it.isFile && it.length() > 84L && out.triangles > 0 }?.absolutePath
+                    val splatName = out.previewSplatFile?.takeIf { it.isFile }?.name
+                    val laserPlyPath = out.laserRefinedPlyFile?.takeIf { it.isFile && it.length() > 0L }?.absolutePath
+                    state.value = state.value.copy(
+                        phase = "done",
+                        progress = 1f,
+                        status = if (stlPath != null) "All-in-One Fusion ready (Splat + STL)" else "Cross3DGS trained (mesh empty)",
+                        detail = parts.joinToString(" · "),
+                        ply = savedSplat.absolutePath,
+                        fusedStl = stlPath,
+                        fusedCloudSplat = splatName,
+                        laserOnlyPly = laserPlyPath,
+                        hasMasks = useMasks && scanHasMasks(dir),
+                    )
+                }.onFailure { err ->
+                    Log.e("Pipeline", "Unified fusion TSDF stage failed", err)
+                    state.value = state.value.copy(
+                        phase = "done",
+                        progress = 1f,
+                        status = "Splat trained — TSDF mesh failed",
+                        detail = err.message ?: err.javaClass.simpleName,
+                        ply = savedSplat.absolutePath,
+                        hasMasks = useMasks && scanHasMasks(dir),
+                    )
+                }
+            }
+        }
+    }
+
     private fun fuseAndMesh(scan: Scan) {
         if (scan.kind() != ScanKind.FUSED) {
             state.value = state.value.copy(
@@ -882,8 +1066,8 @@ class PipelineActivity : ComponentActivity() {
             phase = "training",
             scanKind = ScanKind.FUSED,
             progress = 0f,
-            status = "Fusing Laser + Dense MVS…",
-            detail = "Preparing bundle-adjusted fusion for ${scan.name}",
+            status = "Meshing Laser + MVS + Splat…",
+            detail = "Preparing bundle-adjusted TSDF fusion for ${scan.name}",
             fusedStl = null,
             fusedCloudSplat = null,
         )
@@ -899,11 +1083,12 @@ class PipelineActivity : ComponentActivity() {
             }
             withContext(Dispatchers.Main) {
                 res.onSuccess { out ->
-                    val parts = ArrayList<String>(7)
+                    val parts = ArrayList<String>(8)
                     if (out.triangles > 0) parts += "${out.triangles} tris (${String.format(Locale.US, "%.2g", out.voxelMm)} mm)"
                     if (out.laserPoints > 0) parts += "${out.laserPoints} laser pts"
                     if (out.vioAnchoredFrames > 0) parts += "${out.vioAnchoredFrames} VIO-anchored"
                     parts += "${out.mvsPoints} MVS pts"
+                    if (out.splatPoints > 0) parts += "${out.splatPoints} splat surfels"
                     if (out.laserPoints > 0) {
                         parts += String.format(Locale.US, "scale %.3fx", out.laserScale)
                     }
@@ -912,9 +1097,13 @@ class PipelineActivity : ComponentActivity() {
                     val splatName = out.previewSplatFile?.takeIf { it.isFile }?.name
                     val laserPlyPath = out.laserRefinedPlyFile?.takeIf { it.isFile && it.length() > 0L }?.absolutePath
                     state.value = state.value.copy(
-                        phase = "ready",
+                        phase = "done",
                         progress = 1f,
-                        status = if (stlPath != null) "Fused STL mesh ready" else "Fused cloud ready",
+                        status = when {
+                            stlPath != null && out.splatPoints > 0 -> "Fused Laser + MVS + Splat mesh ready"
+                            stlPath != null -> "Fused STL mesh ready"
+                            else -> "Fused cloud ready"
+                        },
                         detail = parts.joinToString(" · "),
                         fusedStl = stlPath,
                         fusedCloudSplat = splatName,
@@ -1329,6 +1518,7 @@ class PipelineActivity : ComponentActivity() {
         const val EXTRA_IMPORT_STL_PATH = "com.tomppi.enderslicer.IMPORT_STL_PATH"
 
         const val ACTION_REDO = "redo"
+        const val ACTION_FUSE_TRAIN = "fuse_train"
         const val ACTION_FUSE = "fuse"
         const val ACTION_TRAIN = "train"
         const val ACTION_EXPORT_PC = "export_pc"

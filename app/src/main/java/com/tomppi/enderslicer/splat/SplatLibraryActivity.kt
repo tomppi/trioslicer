@@ -664,19 +664,26 @@ class SplatLibraryActivity : ComponentActivity() {
                             }
                         }
                     } else {
-                        if (session.kind != ScanKind.LASER_ONLY) {
-                            Button(onClick = { launchSessionAction(session, PipelineActivity.ACTION_REDO) }) {
+                        if (session.kind == ScanKind.FUSED && session.reconstructed) {
+                            Button(onClick = { launchSessionAction(session, PipelineActivity.ACTION_FUSE_TRAIN) }) {
+                                Text("Fuse & Train")
+                            }
+                            OutlinedButton(onClick = { launchSessionAction(session, PipelineActivity.ACTION_REDO) }) {
                                 Text("Redo / Mask")
                             }
-                        }
-                        if (session.kind == ScanKind.FUSED && session.reconstructed) {
                             OutlinedButton(onClick = { launchSessionAction(session, PipelineActivity.ACTION_FUSE) }) {
-                                Text("Fuse & Mesh")
+                                Text("Re-mesh STL")
                             }
-                        }
-                        if (session.kind != ScanKind.LASER_ONLY && session.reconstructed) {
-                            OutlinedButton(onClick = { launchSessionAction(session, PipelineActivity.ACTION_TRAIN) }) {
+                        } else if (session.kind == ScanKind.SPLAT_ONLY && session.reconstructed) {
+                            Button(onClick = { launchSessionAction(session, PipelineActivity.ACTION_TRAIN) }) {
                                 Text("Train Splat")
+                            }
+                            OutlinedButton(onClick = { launchSessionAction(session, PipelineActivity.ACTION_REDO) }) {
+                                Text("Redo / Mask")
+                            }
+                        } else if (session.kind != ScanKind.LASER_ONLY) {
+                            Button(onClick = { launchSessionAction(session, PipelineActivity.ACTION_REDO) }) {
+                                Text("Redo / Mask")
                             }
                         }
                         session.stlFile?.let { stl ->
