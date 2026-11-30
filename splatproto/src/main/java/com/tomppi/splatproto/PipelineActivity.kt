@@ -1234,10 +1234,8 @@ class PipelineActivity : ComponentActivity() {
             val ok = runCatching {
                 startActivity(
                     Intent().setClassName(packageName, cls)
-                        .putExtra("com.tomppi.enderslicer.splat.PATH", ply.absolutePath)
-                        .putExtra("com.tomppi.enderslicer.splat.TITLE", ply.name)
-                        .putExtra("com.rawmechatronics.easyscanner.splat.PATH", ply.absolutePath)
-                        .putExtra("com.rawmechatronics.easyscanner.splat.TITLE", ply.name),
+                        .putExtra("splat_path", ply.absolutePath)
+                        .putExtra("splat_title", ply.name),
                 )
                 true
             }.getOrDefault(false)
@@ -1247,13 +1245,19 @@ class PipelineActivity : ComponentActivity() {
     }
 
     private fun openCloudView(splatName: String) {
+        val file = File(File(filesDir, "splats"), splatName)
         val candidates = listOf(
             "com.tomppi.enderslicer.easyscan.LaserCloudViewerActivity",
             "com.rawmechatronics.easyscanner.splat.LaserCloudViewerActivity",
         )
         for (cls in candidates) {
             val ok = runCatching {
-                startActivity(Intent().setClassName(packageName, cls).putExtra("file", splatName))
+                startActivity(
+                    Intent().setClassName(packageName, cls)
+                        .putExtra("file", splatName)
+                        .putExtra("path", file.absolutePath)
+                        .putExtra("title", splatName),
+                )
                 true
             }.getOrDefault(false)
             if (ok) return
