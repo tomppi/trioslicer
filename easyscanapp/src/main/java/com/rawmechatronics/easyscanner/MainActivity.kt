@@ -137,6 +137,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
     private val liveMeshRangeGate = CaptureRangeGate()
     private var livePoseMode: LiveMeshController.PoseMode = LiveMeshController.PoseMode.VIO
     private var fusionPreviewExpanded = false
+    @Volatile private var lastIdleTrailPos: DoubleArray? = null
     private var lastIntrinsicsMtime = 0L
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -688,12 +689,28 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
     }
 
     private fun setFusionPreviewVisible(visible: Boolean, reset: Boolean = false) {
-        if (reset) b.fusionPreviewView.clearPreview()
+        if (reset) {
+            b.fusionPreviewView.clearPreview()
+            lastIdleTrailPos = null
+        }
         if (visible) {
             b.overlay.hideMinimap = true
             b.fusionPreviewCard.visibility = View.VISIBLE
             processor.fusionPreviewListener = { cap, live, pose, kf ->
-                b.fusionPreviewView.pushFrame(cap, live, pose, kf)
+                val capturing = photoDir != null || splatSession != null
+                if (capturing) {
+                    b.fusionPreviewView.pushFrame(cap, live, pose, kf)
+                } else if (pose != null) {
+                    // Idle 3D VIO/Tags minimap: show live camera frustum + pointing ray + 2.5 cm breadcrumb trail.
+                    val c = pose.cameraCentre()
+                    val prev = lastIdleTrailPos
+                    val movedEnough = prev == null || run {
+                        val dx = c[0] - prev[0]; val dy = c[1] - prev[1]; val dz = c[2] - prev[2]
+                        dx * dx + dy * dy + dz * dz >= 0.025 * 0.025
+                    }
+                    if (movedEnough) lastIdleTrailPos = c
+                    b.fusionPreviewView.pushFrame(null, live, pose, movedEnough)
+                }
             }
             applyFusionPreviewLayout()
         } else {
@@ -701,6 +718,20 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
             fusionPreviewExpanded = false
             b.fusionPreviewCard.visibility = View.GONE
             b.overlay.hideMinimap = false
+        }
+    }
+
+    /** Replaces the legacy 2D VIO minimap with the 3D FusionPreviewView whenever VIO or Tags are tracking. */
+    private fun syncMinimapPreview() {
+        val captureOpen = photoDir != null || splatSession != null
+        val trackingLive = vio?.initialized == true || tagTracker.latest?.poseValid == true
+        val wantVisible = !liveMesh.active && (captureOpen || trackingLive)
+        if (wantVisible) {
+            if (b.fusionPreviewCard.visibility != View.VISIBLE) {
+                setFusionPreviewVisible(true, reset = !captureOpen)
+            }
+        } else if (b.fusionPreviewCard.visibility == View.VISIBLE) {
+            setFusionPreviewVisible(false)
         }
     }
 
@@ -734,11 +765,25 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
     }
 
     private fun updateFusionPreviewBadge() {
+        syncMinimapPreview()
         if (b.fusionPreviewCard.visibility != View.VISIBLE) return
         val splat = splatSession
         if (splat != null) {
             val res = if (splat.lastWidth > 0) " · ${splat.lastWidth}×${splat.lastHeight}" else ""
             b.fusionPreviewBadge.setIfChanged("${splat.savedCount} photos$res")
+            return
+        }
+        if (photoDir == null) {
+            val v = vio
+            val label = when {
+                tagTracker.mode == TagTracker.Mode.TAGS_ONLY -> "Tags 3D"
+                tagTracker.mode == TagTracker.Mode.VIO_PLUS_TAGS && v?.initialized == true ->
+                    "VIO+Tags · %.2fm".format(Locale.US, v.traveledMeters())
+                v?.initialized == true ->
+                    "VIO 3D · %.2fm".format(Locale.US, v.traveledMeters())
+                else -> "3D Pose"
+            }
+            b.fusionPreviewBadge.setIfChanged(label)
             return
         }
         val pts = b.fusionPreviewView.totalCapturedPoints
@@ -2437,6 +2482,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         splatSession = null
         processor.splatAutoCaptureHook = null
         setFusionPreviewVisible(false)
+        syncMinimapPreview()
         camera.setStills(emptyList())
 
         val camId = info?.id ?: "0"
@@ -2830,6 +2876,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         setFusionPreviewVisible(false)
         photoDir = null
         camera.setStills(emptyList())
+        syncMinimapPreview()
         renderButtons()
     }
 

@@ -291,7 +291,7 @@ class FusionPreviewView @JvmOverloads constructor(
         // Small reusable 24 KB direct staging buffer (zero per-frame direct allocations).
         private val stageFloats = 6144
         private val stageBuf = ByteBuffer.allocateDirect(stageFloats * 4).order(ByteOrder.nativeOrder()).asFloatBuffer()
-        private val frustumLines = FloatArray(16 * 3) // 8 line segments = 16 vertices
+        private val frustumLines = FloatArray(18 * 3) // 8 pyramid edges + 1 forward aiming ray = 18 vertices
 
         override fun onSurfaceCreated(gl: GL10?, config: EGLConfig?) {
             GLES30.glEnable(GLES30.GL_DEPTH_TEST)
@@ -417,7 +417,7 @@ class FusionPreviewView @JvmOverloads constructor(
                 hasFrustum = true
             }
 
-            if (anyAdded && !userMoved) {
+            if ((anyAdded || (latestPose != null && cloudCount == 0)) && !userMoved) {
                 val f = stats.computeFraming()
                 // Smoothly ease camera target/radius so auto-framing never jumps abruptly.
                 val alpha = if (cloudCount < 400) 0.35f else 0.12f
@@ -477,6 +477,9 @@ class FusionPreviewView @JvmOverloads constructor(
             seg(cx, cy, cz, br[0], br[1], br[2])
             seg(cx, cy, cz, bl[0], bl[1], bl[2])
             segD(tl, tr); segD(tr, br); segD(br, bl); segD(bl, tl)
+            // Forward viewing direction ray so idle VIO minimap clearly shows where the camera points.
+            val aim = pose.cameraToWorld(0.0, 0.0, (s * 4.2f).toDouble())
+            seg(cx, cy, cz, aim[0], aim[1], aim[2])
         }
 
         override fun onDrawFrame(gl: GL10?) {
@@ -543,17 +546,20 @@ class FusionPreviewView @JvmOverloads constructor(
                 GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, 0)
             }
 
-            // 3. Live active camera frustum (warm gold wireframe).
+            // 3. Live active camera frustum (warm gold wireframe + bright cyan aiming ray).
             if (hasFrustum) {
                 GLES30.glUseProgram(solidProg)
                 GLES30.glUniformMatrix4fv(GLES30.glGetUniformLocation(solidProg, "uMvp"), 1, false, mvp, 0)
-                GLES30.glUniform4f(GLES30.glGetUniformLocation(solidProg, "uColor"), 0.98f, 0.80f, 0.08f, 0.95f)
-                GLES30.glLineWidth(2.5f)
                 GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, frustumVbo)
                 val aPos = GLES30.glGetAttribLocation(solidProg, "aPos")
                 GLES30.glEnableVertexAttribArray(aPos)
                 GLES30.glVertexAttribPointer(aPos, 3, GLES30.GL_FLOAT, false, 12, 0)
+                GLES30.glUniform4f(GLES30.glGetUniformLocation(solidProg, "uColor"), 0.98f, 0.80f, 0.08f, 0.95f)
+                GLES30.glLineWidth(2.5f)
                 GLES30.glDrawArrays(GLES30.GL_LINES, 0, 16)
+                GLES30.glUniform4f(GLES30.glGetUniformLocation(solidProg, "uColor"), 0.25f, 0.95f, 1.0f, 0.95f)
+                GLES30.glLineWidth(3.0f)
+                GLES30.glDrawArrays(GLES30.GL_LINES, 16, 2)
                 GLES30.glDisableVertexAttribArray(aPos)
                 GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, 0)
             }

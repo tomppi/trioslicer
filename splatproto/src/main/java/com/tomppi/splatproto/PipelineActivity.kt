@@ -179,6 +179,7 @@ class PipelineActivity : ComponentActivity() {
         dir != null && File(dir, "masks").listFiles { f -> f.isFile && f.name.endsWith(".png", true) }?.isNotEmpty() == true
 
     private var launchedFromEasyScanner = false
+    private var launchedToScans = false
 
     private val state = MutableStateFlow(State())
     private val trailFlow = MutableStateFlow<List<TrackTrail>>(emptyList())
@@ -254,6 +255,7 @@ class PipelineActivity : ComponentActivity() {
     private val maskPreview = mutableStateOf<android.graphics.Bitmap?>(null)
     private val showScans = mutableStateOf(false)
     private val scanItems = mutableStateOf<List<ScanItem>>(emptyList())
+    private val rawEasyScannerSessions = mutableStateOf<List<File>>(emptyList())
     private val scansLoading = mutableStateOf(false)
     private val scanFreeBytes = mutableStateOf(0L)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
@@ -349,7 +351,9 @@ class PipelineActivity : ComponentActivity() {
         val incomingSplatOnly = intent?.getBooleanExtra(EXTRA_SPLAT_ONLY, false) == true ||
             (incomingSession != null && File(incomingSession, "splat_session.json").isFile &&
                 !File(incomingSession, "frames.csv").isFile)
-        launchedFromEasyScanner = incomingSession != null
+        val openScansDirect = incomingSession == null && intent?.getBooleanExtra(EXTRA_OPEN_SCANS, false) == true
+        launchedToScans = openScansDirect
+        launchedFromEasyScanner = incomingSession != null || openScansDirect
         if (incomingSession != null) {
             state.value = state.value.copy(
                 phase = "reconstructing",
@@ -359,6 +363,9 @@ class PipelineActivity : ComponentActivity() {
                 detail = incomingSession.name,
             )
             importEasyScannerSessionDir(incomingSession, autoOpen = true)
+        } else if (openScansDirect) {
+            loadScans()
+            showScans.value = true
         }
 
         setContent {
@@ -532,6 +539,18 @@ class PipelineActivity : ComponentActivity() {
                                     }
                                     ScanKind.FUSED -> {
                                         Button(onClick = { lastScan?.let { fuseAndMesh(it) } }) { Text("Fuse & Mesh (STL)") }
+                                        Button(onClick = { train() }) { Text("Train Splat") }
+                                        s.ply?.let { plyPath ->
+                                            Button(onClick = {
+                                                state.value = state.value.copy(
+                                                    phase = "done",
+                                                    progress = 1f,
+                                                    status = "Trained",
+                                                    ply = plyPath,
+                                                    hasMasks = scanHasMasks(scanDir),
+                                                )
+                                            }) { Text("View Splat") }
+                                        }
                                         s.fusedStl?.let { stlPath ->
                                             Button(onClick = { sendStlToPlate(stlPath) }) { Text("Send to Plate") }
                                         }
@@ -622,6 +641,7 @@ class PipelineActivity : ComponentActivity() {
                 if (showScans.value) {
                     ScansDialog(
                         items = scanItems.value,
+                        rawSessions = rawEasyScannerSessions.value,
                         loading = scansLoading.value,
                         freeBytes = scanFreeBytes.value,
                         onOpen = { item ->
@@ -657,11 +677,19 @@ class PipelineActivity : ComponentActivity() {
                             loadScans()
                         },
                         onImport = { importEasyScannerSession() },
+                        onImportSession = { dir ->
+                            showScans.value = false
+                            importEasyScannerSessionDir(dir, autoOpen = true)
+                        },
+                        onOpenSettings = { showSettings.value = true },
                         onLaserPreview = { item ->
                             showScans.value = false
                             previewLaser(item)
                         },
-                        onDismiss = { showScans.value = false },
+                        onDismiss = {
+                            showScans.value = false
+                            if (launchedToScans && state.value.phase == "idle") finish()
+                        },
                     )
                 }
                 if (showSettings.value) {
@@ -1373,6 +1401,8 @@ class PipelineActivity : ComponentActivity() {
                     val laserOnlyPly = File(exportsDir, "laser-ba-refined.ply")
                         .takeIf { it.isFile && it.length() > 0L }
                         ?: File(exportsDir, "laser-only.ply").takeIf { it.isFile && it.length() > 0L }
+                    val allFiles = d.walkTopDown().filter { it.isFile }.toList()
+                    val latestMod = maxOf(d.lastModified(), allFiles.maxOfOrNull { it.lastModified() } ?: 0L)
                     ScanItem(
                         scan = scan,
                         kind = kind,
@@ -1385,14 +1415,25 @@ class PipelineActivity : ComponentActivity() {
                         laserOnlyPly = laserOnlyPly,
                         hybrid = hasLaser && File(d, "hybrid/hybrid.json").isFile,
                         hasVioPoses = hasVio,
-                        bytes = d.walkTopDown().filter { it.isFile }.sumOf { it.length() },
-                        modified = d.lastModified(),
+                        bytes = allFiles.sumOf { it.length() },
+                        modified = latestMod,
                     )
                 }
-                .sortedByDescending { it.modified }
+                .sortedWith(compareByDescending<ScanItem> { it.modified }.thenByDescending { it.scan.name })
+            val sessionsRoot = getExternalFilesDir(null)?.let { File(it, "sessions") }
+            val rawSessions = sessionsRoot?.listFiles { f ->
+                f.isDirectory && (
+                    File(f, "splat_session.json").isFile ||
+                        File(f, "frames.csv").isFile ||
+                        File(f, "session.json").isFile
+                    )
+            }?.sortedByDescending { d ->
+                maxOf(d.lastModified(), d.walkTopDown().filter { it.isFile }.maxOfOrNull { it.lastModified() } ?: 0L)
+            } ?: emptyList()
             val free = runCatching { StatFs(filesDir.absolutePath).availableBytes }.getOrDefault(0L)
             withContext(Dispatchers.Main) {
                 scanItems.value = items
+                rawEasyScannerSessions.value = rawSessions
                 scanFreeBytes.value = free
                 scansLoading.value = false
             }
@@ -1993,7 +2034,10 @@ class PipelineActivity : ComponentActivity() {
     }
 
     private fun scanSummary(item: ScanItem): String {
-        val parts = ArrayList<String>(6)
+        val parts = ArrayList<String>(7)
+        val timeText = java.text.SimpleDateFormat("MMM d, HH:mm", java.util.Locale.getDefault())
+            .format(java.util.Date(item.modified))
+        parts.add(timeText)
         parts.add("[${item.kind.badge}]")
         if (item.frames > 0) parts.add("${item.frames} frames")
         if (item.masks > 0) parts.add("${item.masks} masks")
@@ -2014,7 +2058,7 @@ class PipelineActivity : ComponentActivity() {
         val kind = scan.kind()
         val pose = scan.reportJson()?.optString("poseSource", "")?.takeIf { it.isNotBlank() }
         val exportsDir = File(scan.dir, "exports")
-        val existingSplat = if (kind == ScanKind.SPLAT_ONLY) {
+        val existingSplat = if (kind != ScanKind.LASER_ONLY) {
             File(exportsDir, "splat.ply").takeIf { it.isFile && it.length() > 0L }?.absolutePath
                 ?: File(filesDir, "splats/${scan.name}-splat.ply").takeIf { it.isFile && it.length() > 0L }?.absolutePath
         } else null
@@ -2054,6 +2098,7 @@ class PipelineActivity : ComponentActivity() {
     @Composable
     private fun ScansDialog(
         items: List<ScanItem>,
+        rawSessions: List<File>,
         loading: Boolean,
         freeBytes: Long,
         onOpen: (ScanItem) -> Unit,
@@ -2065,10 +2110,13 @@ class PipelineActivity : ComponentActivity() {
         onExportPc: (ScanItem) -> Unit,
         onDelete: (ScanItem) -> Unit,
         onImport: () -> Unit,
+        onImportSession: (File) -> Unit,
+        onOpenSettings: () -> Unit,
         onLaserPreview: (ScanItem) -> Unit,
         onDismiss: () -> Unit,
     ) {
         var pendingDelete by remember { mutableStateOf<ScanItem?>(null) }
+        var showRawSessions by remember { mutableStateOf(false) }
         val target = pendingDelete
         if (target != null) {
             AlertDialog(
@@ -2089,18 +2137,61 @@ class PipelineActivity : ComponentActivity() {
         }
         AlertDialog(
             onDismissRequest = onDismiss,
-            title = { Text("Scans") },
+            title = { Text("Scan Sessions") },
             text = {
                 Column {
                     Text(
-                        mb(items.sumOf { it.bytes }) + " in " + items.size + " scans - " + mb(freeBytes) + " free",
+                        mb(items.sumOf { it.bytes }) + " in " + items.size + " scans · " + mb(freeBytes) + " free",
                         style = MaterialTheme.typography.bodySmall,
                     )
                     if (loading) {
                         LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
                         Text("Loading...", style = MaterialTheme.typography.bodySmall)
                     }
-                    TextButton(onClick = onImport) { Text("Import EasyScanner scan") }
+                    Row(
+                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        if (rawSessions.isNotEmpty()) {
+                            TextButton(onClick = { showRawSessions = !showRawSessions }) {
+                                Text(if (showRawSessions) "Hide captures (${rawSessions.size})" else "Import capture (${rawSessions.size})")
+                            }
+                        } else {
+                            TextButton(onClick = onImport) { Text("Import EasyScanner scan") }
+                        }
+                        TextButton(onClick = onOpenSettings) { Text("Settings") }
+                    }
+                    if (showRawSessions && rawSessions.isNotEmpty()) {
+                        Text(
+                            "Raw EasyScanner captures (tap to re-import & redo):",
+                            style = MaterialTheme.typography.labelSmall,
+                            modifier = Modifier.padding(top = 4.dp, bottom = 2.dp),
+                        )
+                        LazyColumn(modifier = Modifier.heightIn(max = 150.dp)) {
+                            items(rawSessions) { dir ->
+                                val mod = java.text.SimpleDateFormat("MMM d, HH:mm", java.util.Locale.getDefault())
+                                    .format(java.util.Date(dir.lastModified()))
+                                val hasSplat = File(dir, "splat_session.json").isFile
+                                val hasLaser = File(dir, "frames.csv").isFile
+                                val tag = when {
+                                    hasSplat && hasLaser -> "HD Fusion"
+                                    hasSplat -> "Splat"
+                                    hasLaser -> "Laser/Fusion"
+                                    else -> "Session"
+                                }
+                                Row(
+                                    modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(dir.name, style = MaterialTheme.typography.bodySmall)
+                                        Text("$mod · $tag", style = MaterialTheme.typography.labelSmall)
+                                    }
+                                    TextButton(onClick = { onImportSession(dir) }) { Text("Import & Redo") }
+                                }
+                            }
+                        }
+                    }
                     LazyColumn(modifier = Modifier.heightIn(max = 380.dp)) {
                         items(items) { item ->
                             Column(modifier = Modifier.fillMaxWidth().padding(vertical = 6.dp)) {
@@ -2112,7 +2203,7 @@ class PipelineActivity : ComponentActivity() {
                                 ) {
                                     when (item.kind) {
                                         ScanKind.SPLAT_ONLY -> {
-                                            TextButton(onClick = { onOpen(item) }) { Text("Open") }
+                                            TextButton(onClick = { onOpen(item) }) { Text("Redo / Mask") }
                                             if (item.reconstructed) {
                                                 TextButton(onClick = { onTrain(item) }) { Text("Train Splat") }
                                             }
@@ -2121,9 +2212,13 @@ class PipelineActivity : ComponentActivity() {
                                             }
                                         }
                                         ScanKind.FUSED -> {
-                                            TextButton(onClick = { onOpen(item) }) { Text("Open") }
+                                            TextButton(onClick = { onOpen(item) }) { Text("Redo / Mask") }
                                             if (item.reconstructed) {
                                                 TextButton(onClick = { onFuse(item) }) { Text("Fuse & Mesh") }
+                                                TextButton(onClick = { onTrain(item) }) { Text("Train Splat") }
+                                            }
+                                            if (item.splat != null) {
+                                                TextButton(onClick = { onView(item) }) { Text("View Splat") }
                                             }
                                             item.fusedStl?.let { stl ->
                                                 TextButton(onClick = { onSendToPlate(stl) }) { Text("Send to Plate") }
@@ -2175,7 +2270,7 @@ class PipelineActivity : ComponentActivity() {
     ) {
         var s by remember { mutableStateOf(current) }
         val showFusion = activeKind == null || activeKind == ScanKind.FUSED
-        val showSplat = activeKind == null || activeKind == ScanKind.SPLAT_ONLY
+        val showSplat = activeKind == null || activeKind == ScanKind.SPLAT_ONLY || activeKind == ScanKind.FUSED
         AlertDialog(
             onDismissRequest = onDismiss,
             title = { Text("Settings") },
@@ -2496,6 +2591,7 @@ class PipelineActivity : ComponentActivity() {
 
     companion object {
         const val EXTRA_EASYSCAN_SESSION = "com.tomppi.splatproto.EASYSCAN_SESSION"
+        const val EXTRA_OPEN_SCANS = "com.tomppi.splatproto.OPEN_SCANS"
         const val EXTRA_SPLAT_ONLY = "com.tomppi.splatproto.SPLAT_ONLY"
         const val EXTRA_MARKER_SIZE_MM = "com.tomppi.splatproto.MARKER_SIZE_MM"
         const val EXTRA_IMPORT_STL_PATH = "com.tomppi.enderslicer.IMPORT_STL_PATH"

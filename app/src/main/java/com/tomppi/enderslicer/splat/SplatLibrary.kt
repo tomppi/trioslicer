@@ -25,6 +25,7 @@ object SplatLibrary {
         val badge: String,
         val isGaussianSplat: Boolean,
         val canDelete: Boolean = true,
+        val modifiedMs: Long = file.lastModified(),
     )
 
     /** Lists all viewable splat and PLY files across app storage, newest first. */
@@ -45,6 +46,7 @@ object SplatLibrary {
                 badge = resolvedBadge,
                 isGaussianSplat = gaussian,
                 canDelete = isInsideAppStorage(context, file),
+                modifiedMs = file.lastModified(),
             )
             seenNames.add(file.name.lowercase())
         }
@@ -113,7 +115,7 @@ object SplatLibrary {
             }
         }
 
-        out.sortByDescending { it.file.lastModified() }
+        out.sortWith(compareByDescending<Entry> { it.modifiedMs }.thenByDescending { it.displayName })
         return out
     }
 

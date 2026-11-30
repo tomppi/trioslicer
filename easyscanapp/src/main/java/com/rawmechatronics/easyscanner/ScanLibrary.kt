@@ -23,13 +23,15 @@ object ScanLibrary {
         return (sessions + scans).sortedByDescending { it.modified }
     }
 
-    /** The Z-up scan.ply when the session has one, else orbiter-recon's laser.ply (board-centred, also Z up). */
+    /** The Z-up scan.ply when the session has one, else laser-only.ply or laser.ply. */
     fun cloudOf(dir: File): File? =
-        listOf(SessionExport.SCAN_PLY, "laser.ply").map { File(dir, it) }.firstOrNull { it.isFile && it.length() > 0 }
+        listOf(SessionExport.SCAN_PLY, "laser-only.ply", "laser.ply").map { File(dir, it) }.firstOrNull { it.isFile && it.length() > 0 }
 
-    fun photos(dir: File): List<File> =
-        (File(dir, "photos").listFiles { f -> f.name.endsWith(".jpg") && !f.name.startsWith(".") } ?: emptyArray())
-            .sortedBy { it.name }
+    fun photos(dir: File): List<File> {
+        val splat = File(dir, "splat_photos").listFiles { f -> f.name.endsWith(".jpg") && !f.name.startsWith(".") } ?: emptyArray()
+        val legacy = File(dir, "photos").listFiles { f -> f.name.endsWith(".jpg") && !f.name.startsWith(".") } ?: emptyArray()
+        return (splat + legacy).sortedBy { it.name }
+    }
 
     private fun newest(dir: File): Long = dir.walkTopDown().filter { it.isFile }.maxOfOrNull { it.lastModified() } ?: dir.lastModified()
 }

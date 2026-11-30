@@ -61,6 +61,8 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
 import java.util.Locale
 
 /**
@@ -249,7 +251,14 @@ class SplatLibraryActivity : ComponentActivity() {
                 Button(onClick = { startActivity(Intent(this@SplatLibraryActivity, PipelineActivity::class.java)) }) {
                     Text("Splat Pipeline")
                 }
-                OutlinedButton(onClick = { startActivity(Intent(this@SplatLibraryActivity, LibraryActivity::class.java)) }) {
+                OutlinedButton(
+                    onClick = {
+                        startActivity(
+                            Intent(this@SplatLibraryActivity, PipelineActivity::class.java)
+                                .putExtra(PipelineActivity.EXTRA_OPEN_SCANS, true),
+                        )
+                    },
+                ) {
                     Text("Sessions")
                 }
                 OutlinedButton(onClick = { importLauncher.launch(arrayOf("*/*")) }) {
@@ -337,6 +346,7 @@ class SplatLibraryActivity : ComponentActivity() {
     private fun EntryCard(entry: SplatLibrary.Entry) {
         val ext = entry.file.extension.lowercase()
         val sizeMb = String.format(Locale.US, "%.1f MB", entry.file.length() / (1024.0 * 1024.0))
+        val timeText = SimpleDateFormat("MMM d, HH:mm", Locale.getDefault()).format(Date(entry.modifiedMs))
         Card(
             colors = CardDefaults.cardColors(containerColor = ComposeColor(0xFF1A1F28)),
             shape = RoundedCornerShape(12.dp),
@@ -369,7 +379,7 @@ class SplatLibraryActivity : ComponentActivity() {
                     }
                 }
                 Text(
-                    text = "$sizeMb · ${ext.uppercase(Locale.US)}",
+                    text = "$timeText · $sizeMb · ${ext.uppercase(Locale.US)}",
                     color = ComposeColor(0xFF9AA5B4),
                     style = MaterialTheme.typography.bodySmall,
                     modifier = Modifier.padding(top = 2.dp, bottom = 8.dp),
