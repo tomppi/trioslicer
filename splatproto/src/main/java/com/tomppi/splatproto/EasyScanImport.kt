@@ -339,10 +339,12 @@ object EasyScanImport {
             val dst = File(scan.imagesDir, name)
             if (!dst.exists()) linkOrCopy(src, dst)
             val ts = row.optLong("sensor_timestamp_ns", 0L)
+            val rsSkewNs = row.optLong("rolling_shutter_skew_ns", 0L).coerceAtLeast(0L)
+            val omegaCam = parseFloat3(row.optJSONArray("omega_cam"))
             val stillVio = parsePose16(row.optString("vio_pose16", ""))
             val near = hybrid.nearest(ts, toleranceNs = 250_000_000L)
             val matchedVio = near?.frame?.vioPose ?: stillVio
-            images += ScanImage(name, 0, -1, floatArrayOf(0f, 1f, 0f), ts, 0L, 0, 0f, false, 0L, null, matchedVio)
+            images += ScanImage(name, 0, -1, floatArrayOf(0f, 1f, 0f), ts, 0L, 0, 0f, false, rsSkewNs, omegaCam, matchedVio)
             var laserRel: String? = null
             val nf = near?.frame
             if (nf != null && nf.laser != null && nf.laserPoints > 0) {
@@ -459,8 +461,10 @@ object EasyScanImport {
             val dst = File(scan.imagesDir, name)
             if (!dst.exists()) linkOrCopy(src, dst)
             val ts = row.optLong("sensor_timestamp_ns", 0L)
+            val rsSkewNs = row.optLong("rolling_shutter_skew_ns", 0L).coerceAtLeast(0L)
+            val omegaCam = parseFloat3(row.optJSONArray("omega_cam"))
             val vioPose = parsePose16(row.optString("vio_pose16", ""))
-            images += ScanImage(name, 0, -1, floatArrayOf(0f, 1f, 0f), ts, 0L, 0, 0f, false, 0L, null, vioPose)
+            images += ScanImage(name, 0, -1, floatArrayOf(0f, 1f, 0f), ts, 0L, 0, 0f, false, rsSkewNs, omegaCam, vioPose)
         }
         if (images.isEmpty()) error("No readable high-res photos in Splat session")
 
@@ -518,6 +522,15 @@ object EasyScanImport {
         val h = jpegSize.second
         val f = maxOf(w, h) * 0.72
         return Intrinsics(w, h, f, f, w * 0.5, h * 0.5, 0.0, 0.0, 0.0, 0.0, 0.0, false) to camId
+    }
+
+    private fun parseFloat3(arr: JSONArray?): FloatArray? {
+        if (arr == null || arr.length() < 3) return null
+        val x = arr.optDouble(0, Double.NaN)
+        val y = arr.optDouble(1, Double.NaN)
+        val z = arr.optDouble(2, Double.NaN)
+        if (!x.isFinite() || !y.isFinite() || !z.isFinite()) return null
+        return floatArrayOf(x.toFloat(), y.toFloat(), z.toFloat())
     }
 
     private fun parsePose16(raw: String): DoubleArray? {

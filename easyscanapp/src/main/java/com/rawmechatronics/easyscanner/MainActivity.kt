@@ -1135,7 +1135,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         if (activeStill != null) {
             try {
                 val pose16 = processor.lastVioPose16
-                val entry = activeStill.recordStill(s, pose16)
+                val entry = activeStill.recordStill(s, pose16, processor.lastVioOmegaCam)
                 val pose = pose16?.let { RigidPose.fromRowMajor16(it, 1.0) }
                 if (entry != null && pose != null) {
                     b.fusionPreviewView.pushFrame(null, null, pose, isKeyframe = true)

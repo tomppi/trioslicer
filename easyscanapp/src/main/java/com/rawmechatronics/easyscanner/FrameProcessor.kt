@@ -73,6 +73,8 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
     @Volatile var laserRidgeFilterEnabled: Boolean = true
     /** Latest world->camera 4x4 row-major VIO pose (metres) for high-res Splat stills. */
     @Volatile var lastVioPose16: DoubleArray? = null
+    /** Latest camera-frame angular velocity (rad/s) from 480 Hz IMU for HD still rolling-shutter BA. */
+    @Volatile var lastVioOmegaCam: FloatArray? = null
     /** Optional per-frame hook invoked on the processing thread for motion-triggered Splat stills. */
     @Volatile var splatAutoCaptureHook: ((RigidPose?) -> Unit)? = null
     /** Supplies hardware rolling-shutter readout duration (ns) from Camera2 CaptureResult. */
@@ -172,6 +174,13 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
                     frameVelCam.fill(0.0)
                     frameVioPose = vr.getPoseAndTwistAtFrame(img.timestamp, frameOmegaCam, frameVelCam)
                     haveVioTwist = frameVioPose != null
+                    if (haveVioTwist && frameOmegaCam.all(Double::isFinite)) {
+                        lastVioOmegaCam = floatArrayOf(
+                            frameOmegaCam[0].toFloat(),
+                            frameOmegaCam[1].toFloat(),
+                            frameOmegaCam[2].toFloat(),
+                        )
+                    }
                 } catch (e: RuntimeException) {
                     Log.w(TAG, "VIO pose query failed", e)
                 }

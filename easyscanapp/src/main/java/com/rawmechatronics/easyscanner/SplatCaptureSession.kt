@@ -26,6 +26,8 @@ class SplatCaptureSession(
         val width: Int,
         val height: Int,
         val vioPose16: DoubleArray?,
+        val rollingShutterSkewNs: Long = 0L,
+        val omegaCam: FloatArray? = null,
     )
 
     val photosDir = File(sessionDir, "splat_photos").apply { mkdirs() }
@@ -96,8 +98,8 @@ class SplatCaptureSession(
         stillInFlightSinceMs = 0L
     }
 
-    /** Writes a delivered high-resolution JPEG still to disk and records its pose + metadata. */
-    fun recordStill(still: Still, vioPose16: DoubleArray?): Entry? {
+    /** Writes a delivered high-resolution JPEG still to disk and records its pose + rolling-shutter metadata. */
+    fun recordStill(still: Still, vioPose16: DoubleArray?, omegaCam: FloatArray? = null): Entry? {
         val index: Int
         synchronized(lock) {
             stillInFlightSinceMs = 0L
@@ -109,12 +111,15 @@ class SplatCaptureSession(
         outFile.writeBytes(still.jpeg)
 
         val poseCopy = vioPose16?.takeIf { it.size == 16 }?.copyOf()
+        val omegaCopy = omegaCam?.takeIf { it.size == 3 && it.all(Float::isFinite) }?.copyOf()
         val entry = Entry(
             file = "splat_photos/$name",
             timestampNs = still.timestampNs,
             width = still.width,
             height = still.height,
             vioPose16 = poseCopy,
+            rollingShutterSkewNs = still.rollingShutterSkewNs.coerceAtLeast(0L),
+            omegaCam = omegaCopy,
         )
         synchronized(lock) {
             entries.add(entry)
@@ -179,6 +184,16 @@ class SplatCaptureSession(
             sb.append("\"sensor_timestamp_ns\": ").append(e.timestampNs).append(", ")
             sb.append("\"width\": ").append(e.width).append(", ")
             sb.append("\"height\": ").append(e.height).append(", ")
+            if (e.rollingShutterSkewNs > 0L) {
+                sb.append("\"rolling_shutter_skew_ns\": ").append(e.rollingShutterSkewNs).append(", ")
+            }
+            val om = e.omegaCam
+            if (om != null && om.size == 3) {
+                sb.append("\"omega_cam\": [")
+                    .append(String.format(Locale.US, "%.6f", om[0])).append(", ")
+                    .append(String.format(Locale.US, "%.6f", om[1])).append(", ")
+                    .append(String.format(Locale.US, "%.6f", om[2])).append("], ")
+            }
             sb.append("\"vio_pose16\": ")
             val vp = e.vioPose16
             if (vp != null && vp.size == 16) {

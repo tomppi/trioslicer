@@ -183,8 +183,14 @@ data class CameraInfo(
     }
 }
 
-/** A JPEG still and the sensor timestamp of its exposure. */
-class Still(val jpeg: ByteArray, val timestampNs: Long, val width: Int, val height: Int)
+/** A JPEG still, the sensor timestamp of its exposure, and its hardware rolling-shutter readout skew (ns). */
+class Still(
+    val jpeg: ByteArray,
+    val timestampNs: Long,
+    val width: Int,
+    val height: Int,
+    val rollingShutterSkewNs: Long = 0L,
+)
 
 /**
  * Camera2 pipeline: a hardware-composited preview plus a YUV ImageReader at
@@ -254,6 +260,7 @@ class CameraController(
     /** Measured hardware rolling-shutter readout duration from row 0 to row H-1 (ns), 0 if unavailable. */
     @Volatile var rollingShutterSkewNs: Long = 0L
         private set
+    @Volatile private var stillRollingShutterSkewNs: Long = 0L
 
     private val frameCallback = object : CameraCaptureSession.CaptureCallback() {
         override fun onCaptureCompleted(session: CameraCaptureSession, request: CaptureRequest, result: TotalCaptureResult) {
@@ -348,6 +355,11 @@ class CameraController(
             b.set(CaptureRequest.JPEG_QUALITY, 95.toByte())
             SamsungCameraVendor.applyTargetSize(b, stillSizes.firstOrNull())
             s.capture(b.build(), object : CameraCaptureSession.CaptureCallback() {
+                override fun onCaptureCompleted(session: CameraCaptureSession, request: CaptureRequest, result: TotalCaptureResult) {
+                    result.get(CaptureResult.SENSOR_ROLLING_SHUTTER_SKEW)?.let { skew ->
+                        if (skew in 1_000_000L..60_000_000L) stillRollingShutterSkewNs = skew
+                    }
+                }
                 override fun onCaptureFailed(session: CameraCaptureSession, request: CaptureRequest, failure: CaptureFailure) {
                     onStillFailed("still capture failed (reason ${failure.reason})", false)
                 }
@@ -490,7 +502,8 @@ class CameraController(
         try {
             val buf = img.planes[0].buffer
             val bytes = ByteArray(buf.remaining()).also { buf.get(it) }
-            onStill(Still(bytes, img.timestamp, img.width, img.height))
+            val skewNs = stillRollingShutterSkewNs.takeIf { it > 0L } ?: rollingShutterSkewNs
+            onStill(Still(bytes, img.timestamp, img.width, img.height, skewNs))
         } finally {
             img.close()
         }
