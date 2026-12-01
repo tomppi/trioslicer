@@ -159,23 +159,18 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
             var arPose: DoubleArray? = null
             var frameVioPose: DoubleArray? = null
             val vr = vio
+            val tVio0 = System.nanoTime()
             if (vr != null && vr.tracking) {
                 try {
-                    val yDup = p[0].buffer.duplicate().also { it.rewind() }
-                    val yBytes = ByteArray(yDup.remaining()); yDup.get(yBytes)
-                    val uDup = p[1].buffer.duplicate().also { it.rewind() }
-                    val uBytes = ByteArray(uDup.remaining()); uDup.get(uBytes)
-                    val vDup = p[2].buffer.duplicate().also { it.rewind() }
-                    val vBytes = ByteArray(vDup.remaining()); vDup.get(vBytes)
                     frameVioPose = vr.submitFrame(
-                        yBytes, uBytes, vBytes,
-                        p[0].rowStride, p[1].rowStride, p[1].pixelStride,
+                        p[0].buffer, p[0].rowStride,
                         img.width, img.height, img.timestamp,
                     )
                 } catch (e: RuntimeException) {
                     Log.w(TAG, "VIO frame failed", e)
                 }
             }
+            val vioCallMs = (System.nanoTime() - tVio0) / 1e6
             if (vr !== lastVio) {
                 lastVio = vr
                 if (arLane) {
@@ -214,9 +209,7 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
                 img.width, img.height, img.timestamp, out.data,
             )
             out.procMs = (System.nanoTime() - t0) / 1e6
-            lastVioMs = if (vio != null && vio?.tracking == true) {
-                (vio?.tYConvMs ?: 0.0) + (vio?.tFeatMs ?: 0.0) + (vio?.tMaskMs ?: 0.0) + (vio?.tFeedMs ?: 0.0)
-            } else 0.0
+            lastVioMs = if (vr != null && vr.tracking) vioCallMs else 0.0
             if (n < 0) {
                 // the frame was processed but its layers did not fit: grow for next time
                 out.data = FloatArray(-n * 2)

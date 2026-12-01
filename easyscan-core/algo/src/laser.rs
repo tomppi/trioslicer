@@ -42,6 +42,7 @@ pub struct LaserParams {
     /// Minimum summed response in a scan line's peak window.
     pub min_mass: f32,
     pub min_points: usize,
+    /// Optional point-count cap per frame (`0` = unlimited, keep every detected scanline point).
     pub max_points: usize,
     /// Adaptive threshold as a fraction of the frame's response peak.
     pub frac: f32,
@@ -55,7 +56,7 @@ impl Default for LaserParams {
             min_sat: 40,
             min_mass: 50.0,
             min_points: 10,
-            max_points: 400,
+            max_points: 0,
             frac: 0.4,
         }
     }
@@ -438,7 +439,11 @@ impl LaserDetector {
         if pts.len() < p.min_points {
             return false;
         }
-        let step = if pts.len() > p.max_points { pts.len() / p.max_points + 1 } else { 1 };
+        let step = if p.max_points > 0 && pts.len() > p.max_points {
+            pts.len() / p.max_points + 1
+        } else {
+            1
+        };
         out.extend(pts.iter().step_by(step));
         let steger_sigma = (1.25 * (w.max(h) as f32 / 1280.0).sqrt()).clamp(1.0, 2.0);
         refine_steger_hessian(&self.resp, w, h, out, steger_sigma);
@@ -677,8 +682,8 @@ mod tests {
         let mut out = Vec::new();
         assert!(det.detect(&img.frame(), &Roi::full(320, 480), &LaserParams::default(), &mut out));
         assert!(out.iter().all(|p| (p[0] - 150.0).abs() < 1.0));
-        // 480 rows thinned to ≤ max_points (400) by stride 2
-        assert!(out.len() >= 200 && out.len() <= 400, "{} points", out.len());
+        // default max_points == 0 keeps every detected row without stride thinning
+        assert!(out.len() >= 450 && out.len() <= 480, "{} points", out.len());
     }
 
     #[test]

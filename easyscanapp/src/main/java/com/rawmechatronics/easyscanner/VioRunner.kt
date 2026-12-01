@@ -7,18 +7,27 @@ import android.hardware.SensorEventListener
 import android.hardware.SensorManager
 import android.util.Log
 import java.io.File
+import java.nio.ByteBuffer
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.locks.ReentrantReadWriteLock
 import kotlin.math.abs
 
 /**
  * Feeds Camera2 YUV frames and IMU samples into the native SuperVINS VIO.
  * SuperPoint + LightGlue (TFLite + QNN HTP delegate) drive the front-end on the NPU,
- * feeding the Ceres sliding-window nonlinear optimizer.
+ * feeding the Ceres sliding-window nonlinear optimizer on a dedicated background thread
+ * so the 30 Hz camera/laser thread gets instant IMU-propagated poses without stalling.
  */
 class VioRunner(private val ctx: Context) : SensorEventListener {
     @Volatile private var vio = 0L
-    private var sp = 0L
+    @Volatile private var sp = 0L
     private var sensors: SensorManager? = null
     private var imuThread: android.os.HandlerThread? = null
+    private var visualThread: android.os.HandlerThread? = null
+    @Volatile private var visualHandler: android.os.Handler? = null
+    private val visualBusy = AtomicBoolean(false)
+    private val visualLock = Any()
+    private val handleLock = ReentrantReadWriteLock()
     private val imuLock = Any()
     private val interpAccel = FloatArray(3)
     private val accel = FloatArray(3)
@@ -31,7 +40,9 @@ class VioRunner(private val ctx: Context) : SensorEventListener {
     private var haveGyro = false
     @Volatile private var lastImuTs = 0.0
     private var lastFrameTs = 0.0
+    @Volatile private var lastVisualDispatchTs = -1.0
     private var lastVisualFrameTs = -1.0
+    private var poseLogCount = 0
     // IMU path diagnostics: a wrong rate/pairing here corrupts every propagation step.
     private var imuAccelEvents = 0L
     private var imuGyroEvents = 0L
@@ -72,7 +83,16 @@ class VioRunner(private val ctx: Context) : SensorEventListener {
     fun startTrackingSilent() { tracking = true }
 
     /** OpenVINS static-init stage: after stillness it asks the user to move. */
-    fun initReadyToMove(): Boolean = vio != 0L && NativeLib.nativeVioInitReadyToMove(vio)
+    fun initReadyToMove(): Boolean {
+        val rl = handleLock.readLock()
+        rl.lock()
+        try {
+            val h = vio
+            return h != 0L && NativeLib.nativeVioInitReadyToMove(h)
+        } finally {
+            rl.unlock()
+        }
+    }
 
     /** Feed frames only while tracking is on (the UI has a Track button). */
     @Volatile var tracking = false
@@ -248,6 +268,12 @@ class VioRunner(private val ctx: Context) : SensorEventListener {
         } catch (e: Exception) {
             Log.w(TAG, "flood.txt read failed", e)
         }
+        // Dedicated visual VIO thread (XFeat + LighterGlue + Ceres) so 30 Hz camera/laser capture never stalls.
+        val tVis = android.os.HandlerThread("vio-vis", android.os.Process.THREAD_PRIORITY_DEFAULT).apply { start() }
+        visualThread = tVis
+        visualHandler = android.os.Handler(tVis.looper)
+        visualBusy.set(false)
+        lastVisualDispatchTs = -1.0
         // Dedicated high-priority IMU thread so 480 Hz IMU events never stall behind SuperPoint/board processing.
         val tImu = android.os.HandlerThread("vio-imu", android.os.Process.THREAD_PRIORITY_URGENT_AUDIO).apply { start() }
         imuThread = tImu
@@ -311,50 +337,89 @@ class VioRunner(private val ctx: Context) : SensorEventListener {
         val gw = Math.sqrt((gyro[0] * gyro[0] + gyro[1] * gyro[1] + gyro[2] * gyro[2]).toDouble())
         gyroSum += gw
         if (gw > gyroMax) gyroMax = gw
-        NativeLib.nativeVioFeedImu(vHandle, interpAccel[0], interpAccel[1], interpAccel[2], gyro[0], gyro[1], gyro[2], ts)
+        val rl = handleLock.readLock()
+        rl.lock()
+        try {
+            val h = vio
+            if (h != 0L) {
+                NativeLib.nativeVioFeedImu(h, interpAccel[0], interpAccel[1], interpAccel[2], gyro[0], gyro[1], gyro[2], ts)
+            }
+        } finally {
+            rl.unlock()
+        }
         lastImuTs = ts
         }
     }
 
     override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {}
 
-    /** Feed the current Camera2 image and return its world-to-camera pose, or null if unavailable. */
+    /**
+     * Feed the current Camera2 Y-plane and immediately return its world-to-camera pose
+     * (480 Hz IMU-propagated from the latest SuperVINS state) without blocking the 30 Hz
+     * camera/laser thread. Heavy XFeat + LighterGlue + Ceres visual solves run asynchronously
+     * at ~12–15 Hz on `vio-vis`.
+     */
     fun submitFrame(
-        y: ByteArray, u: ByteArray, v: ByteArray,
-        yStride: Int, uvStride: Int, uvPixelStride: Int,
+        yBuf: ByteBuffer, yStride: Int,
         width: Int, height: Int, timestampNs: Long,
-    ): DoubleArray? = synchronized(PROCESS_LOCK) {
-        if (!tracking) { lastKp = null; return@synchronized null }
-        if (vio == 0L || sp == 0L) return@synchronized null
+    ): DoubleArray? {
+        if (!tracking) { lastKp = null; return null }
+        if (vio == 0L || sp == 0L) return null
         val timestampSec = timestampNs * 1e-9
-        if (!(timestampSec > lastFrameTs)) return@synchronized null  // duplicate/reversed camera frames
+        if (!(timestampSec > lastFrameTs)) return null  // duplicate/reversed camera frames
         lastFrameTs = timestampSec
-        tYConvMs = 0.0; tFeatMs = 0.0; tMaskMs = 0.0; tFeedMs = 0.0
 
-        // SuperVINS sliding-window visual rate (~12 Hz, matching upstream 10 Hz design):
-        // 10 window frames span ~0.8-1.0 s for strong SfM parallax and fewer LightGlue hops.
-        // Between visual frames, return exact IMU-propagated poses at 30 Hz once initialized.
-        if (lastVisualFrameTs > 0.0 && (timestampSec - lastVisualFrameTs) < VISUAL_FRAME_MIN_DT_SEC) {
-            return@synchronized if (initialized) cameraPoseAtFrame(timestampSec) else null
+        val vh = visualHandler
+        if (vh != null &&
+            (lastVisualDispatchTs < 0.0 || (timestampSec - lastVisualDispatchTs) >= VISUAL_FRAME_MIN_DT_SEC) &&
+            visualBusy.compareAndSet(false, true)
+        ) {
+            val yDup = yBuf.duplicate().also { it.rewind() }
+            val yBytes = ByteArray(yDup.remaining())
+            yDup.get(yBytes)
+            lastVisualDispatchTs = timestampSec
+            val posted = vh.post {
+                try {
+                    runVisualFrame(yBytes, yStride, width, height, timestampNs, timestampSec)
+                } catch (t: Throwable) {
+                    Log.w(TAG, "async VIO visual frame failed", t)
+                } finally {
+                    visualBusy.set(false)
+                }
+            }
+            if (!posted) visualBusy.set(false)
         }
+
+        return if (initialized) cameraPoseAtFrame(timestampSec) else null
+    }
+
+    /** Runs XFeat + LighterGlue + Ceres optimization off the 30 Hz camera thread. */
+    private fun runVisualFrame(
+        y: ByteArray, yStride: Int, width: Int, height: Int,
+        timestampNs: Long, timestampSec: Double,
+    ) = synchronized(visualLock) {
+        if (!tracking) return@synchronized
+        val vHandle = vio
+        val sHandle = sp
+        if (vHandle == 0L || sHandle == 0L) return@synchronized
         val tStage0 = System.nanoTime()
 
         val gray = bilinearDownsampleY(y, yStride, width, height, GW, GH)
         tYConvMs = (System.nanoTime() - tStage0) / 1e6
         val tFeat0 = System.nanoTime()
         // XFeat takes 1-channel grayscale natively — no YUV-to-RGB conversion needed.
-        val feat = SpTflite.features(sp, gray)
+        val feat = SpTflite.features(sHandle, gray)
         tFeatMs = (System.nanoTime() - tFeat0) / 1e6
         if (feat == null) {
-            if (frameCount % 30 == 0) Log.w(TAG, "features() null sp=" + sp)
-            return@synchronized null
+            if (frameCount % 30 == 0) Log.w(TAG, "features() null sp=" + sHandle)
+            return@synchronized
         }
-        if (feat.isEmpty()) return@synchronized null
+        if (feat.isEmpty()) return@synchronized
         lastFeaturePacked = feat
         lastFeatureTimestampNs = timestampNs
         val n = feat[0].toInt()
         lastDetN = n
-        if (n <= 0) return@synchronized null
+        if (n <= 0) return@synchronized
         val tMask0 = System.nanoTime()
         // drop features on the laser stripe (they move with the line and corrupt tracks)
         val lw = laserW
@@ -364,10 +429,10 @@ class VioRunner(private val ctx: Context) : SensorEventListener {
         var nKeep = 0
         for (i in 0 until n) {
             val x = feat[1 + i * 2]
-            val y = feat[2 + i * 2]
+            val yy = feat[2 + i * 2]
             var ok = true
             if (bandOn) {
-                val d = bandNx * (x - bandCx) + bandNy * (y - bandCy)
+                val d = bandNx * (x - bandCx) + bandNy * (yy - bandCy)
                 if (kotlin.math.abs(d) < bandHw) ok = false
             } else if (lpx.isNotEmpty() && lw > 0 && lh > 0) {
                 val sx = 640f / lw
@@ -376,7 +441,7 @@ class VioRunner(private val ctx: Context) : SensorEventListener {
                 var p = 0
                 while (p + 1 < lpx.size) {
                     val dx = x - lpx[p] * sx
-                    val dy = y - lpx[p + 1] * sy
+                    val dy = yy - lpx[p + 1] * sy
                     if (dx * dx + dy * dy < r2) { ok = false; break }
                     p += 2
                 }
@@ -386,7 +451,7 @@ class VioRunner(private val ctx: Context) : SensorEventListener {
         }
         if (nKeep < 20) {
             if (frameCount % 30 == 0) Log.w(TAG, "too few features after stripe mask: " + nKeep)
-            return@synchronized null
+            return@synchronized
         }
         val kp = FloatArray(nKeep * 2)
         val desc = FloatArray(nKeep * 64)
@@ -409,24 +474,23 @@ class VioRunner(private val ctx: Context) : SensorEventListener {
             camOffN++
         }
         val tFeed0 = System.nanoTime()
-        if (!NativeLib.nativeVioFeedFrame(vio, gray, timestampSec, kp, desc)) {
+        if (!NativeLib.nativeVioFeedFrame(vHandle, gray, timestampSec, kp, desc)) {
             tFeedMs = (System.nanoTime() - tFeed0) / 1e6
-            return@synchronized null
+            return@synchronized
         }
         lastVisualFrameTs = timestampSec
-        val now = NativeLib.nativeVioInitialized(vio)
+        val now = NativeLib.nativeVioInitialized(vHandle)
         if (now != initialized) {
             initialized = now
             Log.i(TAG, "VIO initialized=" + now)
         }
-        val pose = if (now) cameraPoseAtFrame(timestampSec) else null
-        if (pose != null && NativeLib.nativeVioGetState(vio, stPos, stVel, stBg, stBa, stQuat)) {
+        if (now && NativeLib.nativeVioGetState(vHandle, stPos, stVel, stBg, stBa, stQuat)) {
             lastSpeedMps = Math.sqrt(stVel[0] * stVel[0] + stVel[1] * stVel[1] + stVel[2] * stVel[2])
         }
         tFeedMs = (System.nanoTime() - tFeed0) / 1e6
         frameCount++
         if (frameCount % 60 == 0) {
-            val ok = NativeLib.nativeVioGetState(vio, stPos, stVel, stBg, stBa, stQuat)
+            val ok = NativeLib.nativeVioGetState(vHandle, stPos, stVel, stBg, stBa, stQuat)
             val ns = statSamples.coerceAtLeast(1).toDouble()
             Log.i(TAG, "VIOSTAGE ok=" + ok +
                 " p=%.3f,%.3f,%.3f v=%.3f,%.3f,%.3f |v|=%.3f bg=%.4f,%.4f,%.4f ba=%.4f,%.4f,%.4f".format(
@@ -446,7 +510,6 @@ class VioRunner(private val ctx: Context) : SensorEventListener {
         if (frameCount % 60 == 0) Log.i(TAG, "VIO frames=" + frameCount + " init=" + initialized + " features=" + n +
                 " imu: accelEv=" + imuAccelEvents + " gyroEv=" + imuGyroEvents + " fed=" + imuFed +
                 " reversed=" + imuRejected + " |a|=" + String.format(java.util.Locale.US, "%.2f", lastAccelNorm))
-        pose
     }
 
     /**
@@ -507,7 +570,16 @@ class VioRunner(private val ctx: Context) : SensorEventListener {
     private fun cameraPoseAtFrame(timestampSec: Double): DoubleArray? {
         val p = DoubleArray(3)
         val q = DoubleArray(4)
-        if (!NativeLib.nativeVioGetPoseAtFrame(vio, timestampSec, p, q)) return null
+        val ok: Boolean
+        val rl = handleLock.readLock()
+        rl.lock()
+        try {
+            val h = vio
+            ok = h != 0L && NativeLib.nativeVioGetPoseAtFrame(h, timestampSec, p, q)
+        } finally {
+            rl.unlock()
+        }
+        if (!ok) return null
         val w = q[0]
         val x = q[1]
         val y = q[2]
@@ -522,7 +594,7 @@ class VioRunner(private val ctx: Context) : SensorEventListener {
         val r20 = 2.0 * (x * z - y * w)
         val r21 = 2.0 * (y * z + x * w)
         val r22 = 1.0 - 2.0 * (x * x + y * y)
-        if (frameCount % 60 == 0) {
+        if (poseLogCount++ % 60 == 0) {
             android.util.Log.i(TAG, "pose log p=(%.3f,%.3f,%.3f) q=(%.3f,%.3f,%.3f,%.3f) traj=%d".format(
                 p[0], p[1], p[2], q[0], q[1], q[2], q[3], trajectory.size))
         }
@@ -558,9 +630,15 @@ class VioRunner(private val ctx: Context) : SensorEventListener {
 
     /** Feed calibrated camera-frame 3D laser points (mm) into SuperVINS Ceres for tight metric scale locking. */
     fun feedLaserPointsCamMm(timestampNs: Long, xyzMm: FloatArray, count: Int) {
-        val vHandle = vio
-        if (vHandle == 0L || count < 3 || !tracking) return
-        NativeLib.nativeVioFeedLaserPoints(vHandle, timestampNs * 1e-9, xyzMm, count)
+        if (count < 3 || !tracking) return
+        val rl = handleLock.readLock()
+        rl.lock()
+        try {
+            val vHandle = vio
+            if (vHandle != 0L) NativeLib.nativeVioFeedLaserPoints(vHandle, timestampNs * 1e-9, xyzMm, count)
+        } finally {
+            rl.unlock()
+        }
     }
 
     /**
@@ -570,7 +648,14 @@ class VioRunner(private val ctx: Context) : SensorEventListener {
     fun setLaserLine(meanX: Float, meanY: Float, angleDeg: Float, state: Int, w: Int, h: Int) {
         if (state != 2 || w <= 0 || h <= 0 || !meanX.isFinite() || !meanY.isFinite() || !angleDeg.isFinite()) {
             bandOn = false
-            if (vio != 0L) NativeLib.nativeVioSetLaserBand(vio, 0.0, 0.0, 0.0, 1.0, 0.0, false)
+            val rl = handleLock.readLock()
+            rl.lock()
+            try {
+                val vh = vio
+                if (vh != 0L) NativeLib.nativeVioSetLaserBand(vh, 0.0, 0.0, 0.0, 1.0, 0.0, false)
+            } finally {
+                rl.unlock()
+            }
             return
         }
         val sx = GW.toFloat() / w
@@ -582,9 +667,16 @@ class VioRunner(private val ctx: Context) : SensorEventListener {
         bandNy = Math.cos(a).toFloat()
         bandHw = 22f
         bandOn = true
-        if (vio != 0L) {
-            NativeLib.nativeVioSetLaserBand(vio, bandCx.toDouble(), bandCy.toDouble(),
-                bandNx.toDouble(), bandNy.toDouble(), bandHw.toDouble(), true)
+        val rl = handleLock.readLock()
+        rl.lock()
+        try {
+            val vh = vio
+            if (vh != 0L) {
+                NativeLib.nativeVioSetLaserBand(vh, bandCx.toDouble(), bandCy.toDouble(),
+                    bandNx.toDouble(), bandNy.toDouble(), bandHw.toDouble(), true)
+            }
+        } finally {
+            rl.unlock()
         }
     }
 
@@ -645,6 +737,12 @@ class VioRunner(private val ctx: Context) : SensorEventListener {
     }
 
     private fun releaseLocked() {
+        tracking = false
+        visualHandler = null
+        visualThread?.quitSafely()
+        try { visualThread?.join(1500) } catch (_: InterruptedException) {}
+        visualThread = null
+        synchronized(visualLock) { /* ensure any in-flight visual job finished before freeing native handles */ }
         try {
             sensors?.unregisterListener(this)
         } catch (_: Exception) {
@@ -654,9 +752,15 @@ class VioRunner(private val ctx: Context) : SensorEventListener {
         try { imuThread?.join(300) } catch (_: InterruptedException) {}
         imuThread = null
         synchronized(imuLock) {
-            val h = vio
-            vio = 0L
-            if (h != 0L) NativeLib.nativeVioDestroy(h)
+            val wl = handleLock.writeLock()
+            wl.lock()
+            try {
+                val h = vio
+                vio = 0L
+                if (h != 0L) NativeLib.nativeVioDestroy(h)
+            } finally {
+                wl.unlock()
+            }
         }
         if (sp != 0L) {
             SpTflite.close(sp)
@@ -664,9 +768,11 @@ class VioRunner(private val ctx: Context) : SensorEventListener {
         }
         initialized = false
         tracking = false
+        visualBusy.set(false)
         lastKp = null
         lastSpeedMps = 0.0
         frameCount = 0
+        poseLogCount = 0
         haveAccel = false
         haveGyro = false
         accelTs = 0.0
@@ -674,6 +780,7 @@ class VioRunner(private val ctx: Context) : SensorEventListener {
         gyroTs = 0.0
         lastImuTs = 0.0
         lastFrameTs = 0.0
+        lastVisualDispatchTs = -1.0
         lastVisualFrameTs = -1.0
         imuAccelEvents = 0L
         imuGyroEvents = 0L

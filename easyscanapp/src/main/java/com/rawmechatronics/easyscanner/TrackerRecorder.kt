@@ -54,7 +54,7 @@ class TrackerRecorder(
 
     private val lock = Any()
     private val io = Executors.newSingleThreadExecutor { r -> Thread(r, "es-tracker-rec") }
-    private val queue = ArrayBlockingQueue<Frame>(8)
+    private val queue = ArrayBlockingQueue<Frame>(if (imageEveryN == 0) 32 else 8)
     private var framesWriter: BufferedWriter? = null
     private var imuWriter: BufferedWriter? = null
     private var cornersWriter: BufferedWriter? = null
@@ -126,7 +126,7 @@ class TrackerRecorder(
 
     /** Copy the planes while the Image is valid; encode and write on the IO thread. */
     fun capture(img: Image, r: FrameResult, procMs: Double, vioPose: DoubleArray? = null): CaptureStatus {
-        if (sessionDir == null || savedFrames >= MAX_FRAMES) return CaptureStatus.SKIPPED
+        if (sessionDir == null) return CaptureStatus.SKIPPED
         if (!recordFrames) return CaptureStatus.SKIPPED
         if (r.length <= FrameResult.H.SCAN_ON) return CaptureStatus.SKIPPED
         if (gateOnScan && r[FrameResult.H.SCAN_ON] < 0.5f) return CaptureStatus.SKIPPED
@@ -290,6 +290,5 @@ class TrackerRecorder(
 
     companion object {
         private const val TAG = "EasyScanner"
-        const val MAX_FRAMES = 1200
     }
 }

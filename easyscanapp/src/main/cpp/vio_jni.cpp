@@ -422,23 +422,31 @@ Java_com_rawmechatronics_easyscanner_NativeLib_nativeVioGetPoseAtFrame(
     t_IC = st->t_IC;
     g_vec = Eigen::Vector3d(0.0, 0.0, st->cfg.g_norm);
   }
-  if (!is_init || base_cam_ts <= 0.0 || ts < base_cam_ts || (ts - base_cam_ts) > 0.25) {
+  if (!is_init || base_cam_ts <= 0.0 || ts < base_cam_ts || (ts - base_cam_ts) > 0.40) {
     return JNI_FALSE;
   }
   if (!p_IinW.allFinite() || !R_WI.allFinite() || !v_IinW.allFinite()) return JNI_FALSE;
 
-  // On intermediate camera frames between ~12 Hz visual solves, propagate the latest
+  // On 30 Hz camera frames between ~12-15 Hz async visual solves, propagate the latest
   // optimized state forward to exact camera timestamp ts + td using buffered 480 Hz IMU.
   if (ts > base_cam_ts + 1e-6) {
     const double t_start = base_cam_ts + td_now;
     const double t_end = ts + td_now;
     std::vector<ImuSample> seg;
+    double covered_ts = t_start;
     {
-      std::lock_guard<std::mutex> ilk(st->imu_mtx);
-      if (st->last_imu_ts < t_end) return JNI_FALSE;
+      std::unique_lock<std::mutex> ilk(st->imu_mtx);
+      if (st->last_imu_ts < t_end && (t_end - st->last_imu_ts) <= 0.025) {
+        st->imu_ready.wait_for(ilk, std::chrono::milliseconds(6), [&] {
+          return st->shutting_down.load(std::memory_order_relaxed) || st->last_imu_ts >= t_end;
+        });
+      }
+      if (st->shutting_down.load(std::memory_order_relaxed)) return JNI_FALSE;
+      if (st->last_imu_ts < t_end - 0.015) return JNI_FALSE;
+      covered_ts = std::min(t_end, st->last_imu_ts);
       for (const auto &s : st->recent_imu) {
-        if (s.ts > t_start && s.ts <= t_end) seg.push_back(s);
-        else if (s.ts > t_end) {
+        if (s.ts > t_start && s.ts <= covered_ts) seg.push_back(s);
+        else if (s.ts > covered_ts) {
           seg.push_back(s);
           break;
         }
@@ -450,7 +458,7 @@ Java_com_rawmechatronics_easyscanner_NativeLib_nativeVioGetPoseAtFrame(
       Eigen::Vector3d prev_gyr = seg.front().gyr;
       Eigen::Quaterniond q(R_WI);
       for (size_t i = 0; i < seg.size(); ++i) {
-        const double cur_t = std::min(seg[i].ts, t_end);
+        const double cur_t = std::min(seg[i].ts, covered_ts);
         const double dt = cur_t - prev_t;
         if (dt > 0.0 && dt < 0.05) {
           const Eigen::Vector3d un_acc_0 = q * (prev_acc - ba) - g_vec;
@@ -465,7 +473,7 @@ Java_com_rawmechatronics_easyscanner_NativeLib_nativeVioGetPoseAtFrame(
         prev_t = cur_t;
         prev_acc = seg[i].acc;
         prev_gyr = seg[i].gyr;
-        if (cur_t >= t_end) break;
+        if (cur_t >= covered_ts) break;
       }
       R_WI = q.toRotationMatrix();
     }
