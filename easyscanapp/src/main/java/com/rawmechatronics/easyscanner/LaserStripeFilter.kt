@@ -36,9 +36,11 @@ object LaserStripeFilter {
     )
 
     /**
-     * Verifies `LASER_RAW` points in [result] against the live YUV frame. If fewer than
-     * [MIN_PASS_POINTS] or [MIN_PASS_FRACTION] of points exhibit a true bright narrow ridge
-     * above both perpendicular shoulders, strips all laser layers from [result] in place.
+     * Verifies `LASER_RAW` points in [result] against the live YUV frame per-point (with
+     * local continuity bridging across 1–2 px texture/edge notches). Clean narrow-ridge
+     * segments are kept while background false-positive segments are stripped from
+     * `LASER_RAW`, `LASER_IN`, `LASER_OUT`, and `LASER_CAM`. If fewer than [MIN_PASS_POINTS]
+     * survive overall, all laser layers are cleared.
      */
     fun filterInPlace(result: FrameResult, planes: YuvPlanes, color: String): Verdict {
         var rawOffset = -1
@@ -61,24 +63,29 @@ object LaserStripeFilter {
             return Verdict(false, 0, rawCount)
         }
 
-        val v = verifyRawPoints(result.data, rawOffset, rawCount, planes, color)
-        if (!v.accepted) {
+        val keep = computeKeepMask(result.data, rawOffset, rawCount, planes, color)
+        var keptCount = 0
+        for (k in keep) if (k) keptCount++
+        if (keptCount < MIN_PASS_POINTS) {
             result.clearLaserLayers()
+            return Verdict(false, keptCount, rawCount)
         }
-        return v
+        if (keptCount < rawCount) {
+            compactLaserLayers(result, rawOffset, rawCount, keep, keptCount)
+        }
+        return Verdict(true, keptCount, rawCount)
     }
 
-    /** Core narrow-ridge check on `[x0, y0, x1, y1, ...]` pixel coordinates. */
-    fun verifyRawPoints(
+    /** Evaluates narrow-ridge validity for every point in `coords[offset .. offset + count*2)`. */
+    fun computeKeepMask(
         coords: FloatArray,
         offset: Int,
         count: Int,
         planes: YuvPlanes,
         color: String,
-    ): Verdict {
-        if (count < MIN_PASS_POINTS || planes.width < 16 || planes.height < 16) {
-            return Verdict(false, 0, count)
-        }
+    ): BooleanArray {
+        val rawPass = BooleanArray(count)
+        if (count < MIN_PASS_POINTS || planes.width < 16 || planes.height < 16) return rawPass
         val mode = when (color.lowercase()) {
             "green" -> MODE_GREEN
             "auto" -> MODE_AUTO
@@ -89,7 +96,6 @@ object LaserStripeFilter {
         val shDist = max(8, (14f * scale).roundToInt())
         val shOuter = shDist + max(2, (3f * scale).roundToInt())
 
-        // Global fallback perpendicular direction if local tangent is degenerate.
         var minX = Float.POSITIVE_INFINITY; var maxX = Float.NEGATIVE_INFINITY
         var minY = Float.POSITIVE_INFINITY; var maxY = Float.NEGATIVE_INFINITY
         for (i in 0 until count) {
@@ -101,40 +107,177 @@ object LaserStripeFilter {
         val globalNx = if ((maxX - minX) >= (maxY - minY)) 0f else 1f
         val globalNy = if ((maxX - minX) >= (maxY - minY)) 1f else 0f
 
-        var passed = 0
-        var tested = 0
-        val stride = max(1, count / 120)
-        var i = 0
-        while (i < count) {
+        for (i in 0 until count) {
             val px = coords[offset + i * 2]
             val py = coords[offset + i * 2 + 1]
-            if (px.isFinite() && py.isFinite()) {
-                val i0 = max(0, i - 3)
-                val i1 = min(count - 1, i + 3)
-                val tx = coords[offset + i1 * 2] - coords[offset + i0 * 2]
-                val ty = coords[offset + i1 * 2 + 1] - coords[offset + i0 * 2 + 1]
-                val tlen = hypot(tx.toDouble(), ty.toDouble()).toFloat()
-                val nx: Float
-                val ny: Float
-                if (tlen > 2f) {
-                    nx = -ty / tlen
-                    ny = tx / tlen
-                } else {
-                    nx = globalNx
-                    ny = globalNy
-                }
-                tested++
-                if (isRidgePoint(planes, px, py, nx, ny, coreOff, shDist, shOuter, mode)) {
-                    passed++
-                }
+            if (!px.isFinite() || !py.isFinite()) continue
+            val i0 = max(0, i - 3)
+            val i1 = min(count - 1, i + 3)
+            val tx = coords[offset + i1 * 2] - coords[offset + i0 * 2]
+            val ty = coords[offset + i1 * 2 + 1] - coords[offset + i0 * 2 + 1]
+            val tlen = hypot(tx.toDouble(), ty.toDouble()).toFloat()
+            val nx: Float
+            val ny: Float
+            if (tlen > 2f) {
+                nx = -ty / tlen
+                ny = tx / tlen
+            } else {
+                nx = globalNx
+                ny = globalNy
             }
-            i += stride
+            if (isRidgePoint(planes, px, py, nx, ny, coreOff, shDist, shOuter, mode)) {
+                rawPass[i] = true
+            }
         }
 
-        val minNeeded = max(MIN_PASS_POINTS / stride.coerceAtLeast(1), 6)
-        val frac = if (tested > 0) passed.toFloat() / tested.toFloat() else 0f
-        val ok = passed >= minNeeded && frac >= MIN_PASS_FRACTION
-        return Verdict(ok, passed, tested)
+        // Bridge 1–2 px dropouts inside a contiguous passing laser chain (e.g. crossing a sharp
+        // texture edge) while keeping genuinely isolated false-positive segments rejected.
+        val bridgeMaxDist2 = (10f * scale) * (10f * scale)
+        val keep = rawPass.copyOf()
+        for (i in 1 until count - 1) {
+            if (keep[i]) continue
+            val px = coords[offset + i * 2]
+            val py = coords[offset + i * 2 + 1]
+            if (!px.isFinite() || !py.isFinite()) continue
+            var leftOk = false
+            for (k in 1..2) {
+                val j = i - k
+                if (j >= 0 && rawPass[j]) {
+                    val dx = px - coords[offset + j * 2]
+                    val dy = py - coords[offset + j * 2 + 1]
+                    if (dx * dx + dy * dy <= bridgeMaxDist2) { leftOk = true; break }
+                }
+            }
+            if (!leftOk) continue
+            for (k in 1..2) {
+                val j = i + k
+                if (j < count && rawPass[j]) {
+                    val dx = px - coords[offset + j * 2]
+                    val dy = py - coords[offset + j * 2 + 1]
+                    if (dx * dx + dy * dy <= bridgeMaxDist2) { keep[i] = true; break }
+                }
+            }
+        }
+        return keep
+    }
+
+    /** Compacts `LASER_RAW` and `LASER_CAM` layers in-place to keep only points passing [keep]. */
+    private fun compactLaserLayers(
+        r: FrameResult,
+        rawOffset: Int,
+        rawCount: Int,
+        keep: BooleanArray,
+        keptRawCount: Int,
+    ) {
+        // Snapshot kept 2D pixel positions in case LASER_CAM count differs from LASER_RAW count.
+        val keptX = FloatArray(keptRawCount)
+        val keptY = FloatArray(keptRawCount)
+        var kw = 0
+        for (i in 0 until rawCount) {
+            if (keep[i]) {
+                keptX[kw] = r.data[rawOffset + i * 2]
+                keptY[kw] = r.data[rawOffset + i * 2 + 1]
+                kw++
+            }
+        }
+        val fx = r[FrameResult.H.FX]
+        val fy = r[FrameResult.H.FY]
+        val cx = r[FrameResult.H.CX]
+        val cy = r[FrameResult.H.CY]
+        val hasK = fx > 10f && fy > 10f
+
+        var read = FrameResult.H.LEN
+        var write = FrameResult.H.LEN
+        val data = r.data
+        while (read + 3 <= r.length) {
+            val kind = data[read].toInt()
+            val stride = data[read + 1].toInt()
+            val count = data[read + 2].toInt()
+            val total = 3 + stride * count
+            val srcBase = read + 3
+            if (kind == FrameResult.Layer.LASER_RAW && stride == 2 && count == rawCount) {
+                val headerWrite = write
+                data[write++] = kind.toFloat()
+                data[write++] = stride.toFloat()
+                write++
+                var kept = 0
+                for (i in 0 until count) {
+                    if (!keep[i]) continue
+                    val off = srcBase + i * 2
+                    data[write++] = data[off]
+                    data[write++] = data[off + 1]
+                    kept++
+                }
+                if (kept == 0) write = headerWrite else data[headerWrite + 2] = kept.toFloat()
+            } else if (kind == FrameResult.Layer.LASER_CAM && stride == 3 && count > 0) {
+                val headerWrite = write
+                data[write++] = kind.toFloat()
+                data[write++] = stride.toFloat()
+                write++
+                var kept = 0
+                if (count == rawCount) {
+                    for (i in 0 until count) {
+                        if (!keep[i]) continue
+                        val off = srcBase + i * 3
+                        data[write++] = data[off]
+                        data[write++] = data[off + 1]
+                        data[write++] = data[off + 2]
+                        kept++
+                    }
+                } else if (hasK) {
+                    for (i in 0 until count) {
+                        val off = srcBase + i * 3
+                        val lz = data[off + 2]
+                        if (lz <= 1f) continue
+                        val px = fx * (data[off] / lz) + cx
+                        val py = fy * (data[off + 1] / lz) + cy
+                        var near = false
+                        for (j in 0 until keptRawCount) {
+                            val dx = px - keptX[j]
+                            val dy = py - keptY[j]
+                            if (dx * dx + dy * dy <= 16f) { near = true; break }
+                        }
+                        if (near) {
+                            data[write++] = data[off]
+                            data[write++] = data[off + 1]
+                            data[write++] = data[off + 2]
+                            kept++
+                        }
+                    }
+                } else {
+                    for (i in 0 until count) {
+                        val off = srcBase + i * 3
+                        data[write++] = data[off]
+                        data[write++] = data[off + 1]
+                        data[write++] = data[off + 2]
+                        kept++
+                    }
+                }
+                if (kept == 0) write = headerWrite else data[headerWrite + 2] = kept.toFloat()
+            } else {
+                if (write != read) System.arraycopy(data, read, data, write, total)
+                write += total
+            }
+            read += total
+        }
+        r.length = write
+        if (data.size >= FrameResult.H.LEN) {
+            data[FrameResult.H.LASER_POINTS] = keptRawCount.toFloat()
+        }
+    }
+
+    /** Core narrow-ridge check on `[x0, y0, x1, y1, ...]` pixel coordinates. */
+    fun verifyRawPoints(
+        coords: FloatArray,
+        offset: Int,
+        count: Int,
+        planes: YuvPlanes,
+        color: String,
+    ): Verdict {
+        val keep = computeKeepMask(coords, offset, count, planes, color)
+        var passed = 0
+        for (k in keep) if (k) passed++
+        return Verdict(passed >= MIN_PASS_POINTS, passed, count)
     }
 
     private fun isRidgePoint(

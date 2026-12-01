@@ -75,6 +75,10 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
     @Volatile var lastVioPose16: DoubleArray? = null
     /** Optional per-frame hook invoked on the processing thread for motion-triggered Splat stills. */
     @Volatile var splatAutoCaptureHook: ((RigidPose?) -> Unit)? = null
+    /** Supplies hardware rolling-shutter readout duration (ns) from Camera2 CaptureResult. */
+    @Volatile var rollingShutterSkewNsProvider: (() -> Long)? = null
+    private val frameOmegaCam = DoubleArray(3)
+    private val frameVelCam = DoubleArray(3)
 
     fun applyRangeSettings(st: AppSettings, targetFocusMm: Double, laserEnabled: Boolean = true) {
         val tolMm = st.captureToleranceCm * 10.0
@@ -144,6 +148,7 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
             null // reader closed by a resolution switch
         } ?: return
         deliveredFrames++
+        var visualDispatched = false
         try {
             if (handle == 0L) return
             val cycle0 = System.nanoTime()
@@ -158,16 +163,17 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
             val t0 = System.nanoTime()
             var arPose: DoubleArray? = null
             var frameVioPose: DoubleArray? = null
+            var haveVioTwist = false
             val vr = vio
             val tVio0 = System.nanoTime()
             if (vr != null && vr.tracking) {
                 try {
-                    frameVioPose = vr.submitFrame(
-                        p[0].buffer, p[0].rowStride,
-                        img.width, img.height, img.timestamp,
-                    )
+                    frameOmegaCam.fill(0.0)
+                    frameVelCam.fill(0.0)
+                    frameVioPose = vr.getPoseAndTwistAtFrame(img.timestamp, frameOmegaCam, frameVelCam)
+                    haveVioTwist = frameVioPose != null
                 } catch (e: RuntimeException) {
-                    Log.w(TAG, "VIO frame failed", e)
+                    Log.w(TAG, "VIO pose query failed", e)
                 }
             }
             val vioCallMs = (System.nanoTime() - tVio0) / 1e6
@@ -268,22 +274,25 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
             if (tt != null && tt.enabled && tt.maskLaser && tagSnap != null && tagSnap.tags.isNotEmpty()) {
                 TagTracker.maskLaserInPlace(out, tagSnap.tags)
             }
-            updateAnchor(out, activePose16, img.width, img.height)
-            vio?.let { v ->
-                val state = out[FrameResult.H.LASER_STATE].toInt()
-                if (state == 2) {
-                    v.setLaserLine(out[FrameResult.H.LASER_MEAN_X], out[FrameResult.H.LASER_MEAN_Y],
-                        out[FrameResult.H.LASER_ANGLE], state, img.width, img.height)
-                } else if (state == 0) {
-                    v.setLaserLine(0f, 0f, 0f, 0, img.width, img.height)
+            // Rolling-shutter compensation: un-skew every triangulated LASER_CAM point from its
+            // sensor row time back to the frame midpoint pose using 480 Hz bias-corrected IMU twist.
+            if (haveVioTwist) {
+                val skewNs = rollingShutterSkewNsProvider?.invoke() ?: 0L
+                if (skewNs in 1_000_000L..40_000_000L) {
+                    LaserRollingShutter.unskewLaserCamInPlace(
+                        out, skewNs * 1e-9, frameOmegaCam, frameVelCam, img.height,
+                    )
                 }
             }
-            vio?.let { v ->
+            updateAnchor(out, activePose16, img.width, img.height)
+            vr?.let { v ->
                 var px: FloatArray? = null
                 var camPts: FloatArray? = null
                 var camCount = 0
                 out.forEachLayer { kind, stride, count, offset ->
-                    if (kind == FrameResult.Layer.LASER_RAW && stride == 2 && count > 0) {
+                    if ((kind == FrameResult.Layer.LASER_RAW || kind == FrameResult.Layer.LASER_IN) &&
+                        stride == 2 && count > 0 && px == null
+                    ) {
                         px = FloatArray(count * 2)
                         System.arraycopy(out.data, offset, px!!, 0, count * 2)
                     } else if (kind == FrameResult.Layer.LASER_CAM && stride == 3 && count >= 3) {
@@ -292,8 +301,13 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
                         camCount = count
                     }
                 }
-                val lp = px
-                if (lp != null) v.setLaserPixels(lp, img.width, img.height)
+                // Update exact current-frame pixel laser mask (both Kotlin per-pixel and C++ pixel PCA band)
+                // BEFORE dispatching the async visual VIO frame so zero 1-frame mask lag remains.
+                v.setLaserPixels(px ?: FloatArray(0), img.width, img.height)
+                if (v.tracking) {
+                    v.dispatchVisualFrame(p[0].buffer, p[0].rowStride, img.width, img.height, img.timestamp)
+                    visualDispatched = true
+                }
                 val lc = camPts
                 if (lc != null && camCount >= 3) v.feedLaserPointsCamMm(out.timestampNs, lc, camCount)
             }
@@ -383,6 +397,14 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
             Log.e(TAG, "frame failed", e)
             report(e.message ?: "frame failed")
         } finally {
+            // If we exited early (e.g. buffer resize or AR skip), still keep async VIO fed.
+            val vrFin = vio
+            if (!visualDispatched && vrFin != null && vrFin.tracking) {
+                runCatching {
+                    val p0 = img.planes[0]
+                    vrFin.dispatchVisualFrame(p0.buffer, p0.rowStride, img.width, img.height, img.timestamp)
+                }
+            }
             img.close()
         }
     }
@@ -612,6 +634,88 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
 
     private companion object {
         const val TAG = "EasyScanner"
+    }
+}
+
+/**
+ * Rolling-shutter kinematic un-skew for camera-frame triangulated laser points (`LASER_CAM`, mm).
+ *
+ * Row `v` of a rolling-shutter CMOS sensor is exposed at `dt = skewSec * (v / (H - 1) - 0.5)`
+ * relative to the frame-midpoint pose `T(t_mid)`. Transforming the point triangulated at `t_v`
+ * back into the midpoint camera frame `C(t_mid)` yields:
+ *   `p_mid = exp([omegaCam * dt]_x) * p_tv + velCam * dt * 1000.0`
+ */
+internal object LaserRollingShutter {
+    private const val MAX_OMEGA_RAD_S = 6.0
+    private const val MAX_VEL_M_S = 2.5
+
+    fun unskewLaserCamInPlace(
+        r: FrameResult,
+        skewSec: Double,
+        omegaCam: DoubleArray,
+        velCam: DoubleArray,
+        frameHeight: Int,
+    ): Int {
+        if (frameHeight < 16 || !skewSec.isFinite() || skewSec < 0.0005 || skewSec > 0.040) return 0
+        if (omegaCam.size < 3 || velCam.size < 3) return 0
+        val wx = omegaCam[0]; val wy = omegaCam[1]; val wz = omegaCam[2]
+        val vx = velCam[0]; val vy = velCam[1]; val vz = velCam[2]
+        if (!wx.isFinite() || !wy.isFinite() || !wz.isFinite() ||
+            !vx.isFinite() || !vy.isFinite() || !vz.isFinite()
+        ) return 0
+        val wNorm = Math.sqrt(wx * wx + wy * wy + wz * wz)
+        val vNorm = Math.sqrt(vx * vx + vy * vy + vz * vz)
+        if (wNorm < 1e-4 && vNorm < 1e-4) return 0
+        val wScale = if (wNorm > MAX_OMEGA_RAD_S) MAX_OMEGA_RAD_S / wNorm else 1.0
+        val vScale = if (vNorm > MAX_VEL_M_S) MAX_VEL_M_S / vNorm else 1.0
+        val omX = wx * wScale; val omY = wy * wScale; val omZ = wz * wScale
+        val vlX = vx * vScale * 1000.0; val vlY = vy * vScale * 1000.0; val vlZ = vz * vScale * 1000.0
+
+        val fy = r[FrameResult.H.FY].toDouble()
+        val cy = r[FrameResult.H.CY].toDouble()
+        if (!fy.isFinite() || fy <= 10.0 || !cy.isFinite()) return 0
+        val invHm1 = 1.0 / (frameHeight - 1).toDouble()
+        val data = r.data
+        var adjusted = 0
+
+        r.forEachLayer { kind, stride, count, offset ->
+            if (kind == FrameResult.Layer.LASER_CAM && stride == 3 && count > 0) {
+                for (i in 0 until count) {
+                    val idx = offset + i * 3
+                    val px = data[idx].toDouble()
+                    val py = data[idx + 1].toDouble()
+                    val pz = data[idx + 2].toDouble()
+                    if (!px.isFinite() || !py.isFinite() || !pz.isFinite() || pz <= 10.0) continue
+                    val vRow = (fy * (py / pz) + cy).coerceIn(0.0, (frameHeight - 1).toDouble())
+                    val dt = skewSec * (vRow * invHm1 - 0.5)
+                    val rx = omX * dt; val ry = omY * dt; val rz = omZ * dt
+                    val theta = Math.sqrt(rx * rx + ry * ry + rz * rz)
+                    val qx: Double; val qy: Double; val qz: Double
+                    if (theta > 1e-9) {
+                        val kx = rx / theta; val ky = ry / theta; val kz = rz / theta
+                        val s = Math.sin(theta)
+                        val c = Math.cos(theta)
+                        val c1 = 1.0 - c
+                        val kdp = kx * px + ky * py + kz * pz
+                        val cxp = ky * pz - kz * py
+                        val cyp = kz * px - kx * pz
+                        val czp = kx * py - ky * px
+                        qx = px * c + cxp * s + kx * kdp * c1
+                        qy = py * c + cyp * s + ky * kdp * c1
+                        qz = pz * c + czp * s + kz * kdp * c1
+                    } else {
+                        qx = px + (ry * pz - rz * py)
+                        qy = py + (rz * px - rx * pz)
+                        qz = pz + (rx * py - ry * px)
+                    }
+                    data[idx] = (qx + vlX * dt).toFloat()
+                    data[idx + 1] = (qy + vlY * dt).toFloat()
+                    data[idx + 2] = (qz + vlZ * dt).toFloat()
+                    adjusted++
+                }
+            }
+        }
+        return adjusted
     }
 }
 

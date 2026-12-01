@@ -57,7 +57,7 @@ impl Default for LaserParams {
             min_mass: 50.0,
             min_points: 10,
             max_points: 0,
-            frac: 0.4,
+            frac: 0.18,
         }
     }
 }
@@ -212,6 +212,8 @@ struct Band {
     /// One luma row's vertically interpolated chroma, ×4.
     u4: Vec<u16>,
     v4: Vec<u16>,
+    /// Scratch for saturated white-core luma restoration within a laser-hue halo.
+    sat_fill: Vec<(usize, u8)>,
 }
 
 /// Reusable detector: owns the response map and per-band scratch so a frame
@@ -356,6 +358,59 @@ impl LaserDetector {
                     if best == 0 {
                         continue;
                     }
+                    // Restore saturated white-hot laser cores: when the centre clips toward
+                    // R≈G≈B≈255, chroma (max-min) collapses into a crater between two outer
+                    // halos. Fill any bright core pixel (Y >= 200) bracketed on BOTH left and
+                    // right by real laser-hue halo with its full-resolution luma Y.
+                    let halo_r = (win * 2).clamp(4, 12);
+                    let halo_min = p.thresh.max(40);
+                    band.sat_fill.clear();
+                    let scan_a = best_x.saturating_sub(halo_r + win).max(sx0);
+                    let scan_b = (best_x + halo_r + win + 1).min(sx1);
+                    for x in scan_a..scan_b {
+                        let yv = y_row[x];
+                        if yv < 200 || row_out[x] >= yv {
+                            continue;
+                        }
+                        let la = x.saturating_sub(halo_r).max(sx0);
+                        let rb = (x + 1 + halo_r).min(sx1);
+                        let left_ok = row_out[la..x].iter().any(|&v| v >= halo_min);
+                        if !left_ok {
+                            continue;
+                        }
+                        let right_ok = row_out[(x + 1)..rb].iter().any(|&v| v >= halo_min);
+                        if !right_ok {
+                            continue;
+                        }
+                        let cx = (x >> 1).min(cw - 1);
+                        let nx = if x & 1 == 0 { cx.saturating_sub(1) } else { (cx + 1).min(cw - 1) };
+                        let u16 = 3 * band.u4[cx] as i32 + band.u4[nx] as i32;
+                        let v16 = 3 * band.v4[cx] as i32 + band.v4[nx] as i32;
+                        let (ar, ag, _ab) = chroma_offsets_16(u16, v16);
+                        let dom = match color {
+                            LaserColor::Green => (yv as i32 + ag).clamp(0, 255),
+                            _ => (yv as i32 + ar).clamp(0, 255),
+                        };
+                        if dom >= 225 {
+                            band.sat_fill.push((x, yv));
+                        }
+                    }
+                    for &(x, yv) in &band.sat_fill {
+                        let prev = row_out[x];
+                        if prev > 0 {
+                            band.hist[prev as usize] = band.hist[prev as usize].saturating_sub(1);
+                        }
+                        row_out[x] = yv;
+                        band.hist[yv as usize] += 1;
+                        if yv > best {
+                            best = yv;
+                            best_x = x;
+                        }
+                        if yv > band.col_val[x] {
+                            band.col_val[x] = yv;
+                            band.col_row[x] = y as u32;
+                        }
+                    }
                     // windowed centroid around the row's peak
                     let a = best_x.saturating_sub(win).max(sx0);
                     let b = (best_x + win + 1).min(sx1);
@@ -400,12 +455,51 @@ impl LaserDetector {
         }
 
         // ── pass 2: column-axis centroids (the stripe runs left-right) ──
+        let halo_r = (win * 2).clamp(4, 12);
+        let halo_min = p.thresh.max(40);
+        let mut col_sat_fill: Vec<(usize, u8)> = Vec::new();
         self.col_pts.clear();
         for x in 0..w {
             if self.col_val[x] == 0 {
                 continue;
             }
-            let r = self.col_row[x] as usize;
+            let mut r = self.col_row[x] as usize;
+            let mut best_v = self.col_val[x];
+            // Restore saturated white-hot cores on horizontal/oblique stripes along the column axis.
+            col_sat_fill.clear();
+            let scan_a = r.saturating_sub(halo_r + win).max(y0);
+            let scan_b = (r + halo_r + win + 1).min(y1);
+            for yy in scan_a..scan_b {
+                let yv = f.y[yy * f.y_stride + x];
+                if yv < 200 || self.resp[yy * w + x] >= yv {
+                    continue;
+                }
+                let ua = yy.saturating_sub(halo_r).max(y0);
+                let db = (yy + 1 + halo_r).min(y1);
+                let up_ok = (ua..yy).any(|ry| self.resp[ry * w + x] >= halo_min);
+                if !up_ok {
+                    continue;
+                }
+                let down_ok = ((yy + 1)..db).any(|ry| self.resp[ry * w + x] >= halo_min);
+                if !down_ok {
+                    continue;
+                }
+                let rgb = f.rgb_at(x, yy);
+                let dom = match color {
+                    LaserColor::Green => rgb[1],
+                    _ => rgb[0],
+                };
+                if dom >= 225 {
+                    col_sat_fill.push((yy, yv));
+                }
+            }
+            for &(yy, yv) in &col_sat_fill {
+                self.resp[yy * w + x] = yv;
+                if yv > best_v {
+                    best_v = yv;
+                    r = yy;
+                }
+            }
             let a = r.saturating_sub(win).max(y0);
             let b = (r + win + 1).min(y1);
             let (mut mass, mut moment) = (0u32, 0u64);
@@ -684,6 +778,30 @@ mod tests {
         assert!(out.iter().all(|p| (p[0] - 150.0).abs() < 1.0));
         // default max_points == 0 keeps every detected row without stride thinning
         assert!(out.len() >= 450 && out.len() <= 480, "{} points", out.len());
+    }
+
+    #[test]
+    fn saturated_white_core_recovers_exact_centre() {
+        // White-hot saturated centre (R=255, G=252, B=252 -> chroma ≈ 3) flanked by red halos
+        // at ±2..3 px. Without luma-core restoration, the centroid splits ±2.5 px onto a halo.
+        let true_x = 180.4f64;
+        let img = TestImage::new(360, 240, |x, _y| {
+            let d = (x as f64 - true_x).abs();
+            if d < 1.2 {
+                [255, 252, 252]
+            } else if d < 3.6 {
+                let t = 1.0 - (d - 1.2) / 2.4;
+                [255, (60.0 + 40.0 * (1.0 - t)) as u8, (65.0 + 35.0 * (1.0 - t)) as u8]
+            } else {
+                [70, 72, 70]
+            }
+        });
+        let mut det = LaserDetector::default();
+        let mut out = Vec::new();
+        assert!(det.detect(&img.frame(), &Roi::full(360, 240), &LaserParams::default(), &mut out));
+        assert!(out.len() >= 200, "only {} points", out.len());
+        let mean_err: f64 = out.iter().map(|p| (p[0] as f64 - true_x).abs()).sum::<f64>() / out.len() as f64;
+        assert!(mean_err < 0.35, "saturated core drifted onto halo: mean_err={mean_err:.3} px");
     }
 
     #[test]

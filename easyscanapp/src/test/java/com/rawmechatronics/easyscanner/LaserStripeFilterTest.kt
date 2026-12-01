@@ -192,4 +192,91 @@ class LaserStripeFilterTest {
         val verdict = LaserStripeFilter.filterInPlace(res, planes, "red")
         assertFalse(verdict.accepted)
     }
+
+    @Test
+    fun keepsCleanLaserSegmentWhileRejectingRedBackgroundSegment() {
+        // Left 20% (x in 40..160) has a crisp red laser stripe on dark gray;
+        // Right 80% (x in 160..600) is a uniform bright red object (no laser ridge).
+        val planes = makeYuv(640, 480) { x, y ->
+            if (x < 160) {
+                val d = abs(y - 240).toDouble()
+                val k = exp(-d * d / 3.5)
+                val bg = intArrayOf(65, 68, 66)
+                val laser = intArrayOf(255, 25, 40)
+                IntArray(3) { (bg[it] * (1.0 - k) + laser[it] * k).toInt() }
+            } else {
+                intArrayOf(215, 55, 50)
+            }
+        }
+        val pts = (40 until 600 step 4).map { it.toFloat() to 240f } // 30 clean + 110 red-bg points
+        val res = makeResult(pts, includePoseAndCam = true)
+        val verdict = LaserStripeFilter.filterInPlace(res, planes, "red")
+        assertTrue("partial clean laser segment must be kept instead of wiping whole frame: $verdict", verdict.accepted)
+        assertTrue("expected ~25..35 kept points, got ${verdict.passedPoints}", verdict.passedPoints in 20..40)
+
+        var keptRaw = 0
+        var keptCam = 0
+        res.forEachLayer { kind, _, count, _ ->
+            if (kind == FrameResult.Layer.LASER_RAW) keptRaw = count
+            if (kind == FrameResult.Layer.LASER_CAM) keptCam = count
+        }
+        assertEquals(verdict.passedPoints, keptRaw)
+        assertEquals(verdict.passedPoints, keptCam)
+    }
+
+    @Test
+    fun rollingShutterUnskewRecoversExactMidpointPointUnderTranslationAndRotation() {
+        // Stationary world point P = (0, 0, 500 mm) at midpoint t_mid (R=I, c=0).
+        // Camera moves with velCam = (+0.20 m/s, 0, 0) and rotates yaw omegaCam = (0, +0.50 rad/s, 0).
+        // Skew = 12 ms -> top row (v=0) has dt = -6 ms, bottom row (v=719) has dt = +6 ms.
+        val skewSec = 0.012
+        val fy = 700.0
+        val cy = 360.0
+        val h = 720
+        val omega = doubleArrayOf(0.0, 0.50, 0.0)
+        val vel = doubleArrayOf(0.20, 0.0, 0.0)
+
+        // True midpoint camera-frame points at top (v≈0), mid (v≈360), bottom (v≈719):
+        val trueMidPts = arrayOf(
+            doubleArrayOf(0.0, -250.0, 500.0), // v ≈ 10 px
+            doubleArrayOf(0.0, 0.0, 500.0),    // v = 360 px (dt = 0)
+            doubleArrayOf(0.0, 250.0, 500.0),  // v ≈ 710 px
+        )
+
+        // Forward-simulate the skewed camera observation at t_v = t_mid + dt:
+        // p_tv = exp(-omega * dt) * (p_mid - vel * dt * 1000)
+        val r = FrameResult(512)
+        r.data[FrameResult.H.FY] = fy.toFloat()
+        r.data[FrameResult.H.CY] = cy.toFloat()
+        var p = FrameResult.H.LEN
+        r.data[p++] = FrameResult.Layer.LASER_CAM.toFloat()
+        r.data[p++] = 3f
+        r.data[p++] = trueMidPts.size.toFloat()
+        for (pm in trueMidPts) {
+            val v = (fy * (pm[1] / pm[2]) + cy).coerceIn(0.0, (h - 1).toDouble())
+            val dt = skewSec * (v / (h - 1).toDouble() - 0.5)
+            val dx = pm[0] - vel[0] * dt * 1000.0
+            val dy = pm[1] - vel[1] * dt * 1000.0
+            val dz = pm[2] - vel[2] * dt * 1000.0
+            val ang = -omega[1] * dt
+            val c = kotlin.math.cos(ang); val s = kotlin.math.sin(ang)
+            val sx = c * dx + s * dz
+            val sy = dy
+            val sz = -s * dx + c * dz
+            r.data[p++] = sx.toFloat()
+            r.data[p++] = sy.toFloat()
+            r.data[p++] = sz.toFloat()
+        }
+        r.length = p
+
+        val adjusted = LaserRollingShutter.unskewLaserCamInPlace(r, skewSec, omega, vel, h)
+        assertEquals(3, adjusted)
+        val base = FrameResult.H.LEN + 3
+        for (i in trueMidPts.indices) {
+            val errX = abs(r.data[base + i * 3] - trueMidPts[i][0])
+            val errY = abs(r.data[base + i * 3 + 1] - trueMidPts[i][1])
+            val errZ = abs(r.data[base + i * 3 + 2] - trueMidPts[i][2])
+            assertTrue("point $i residual too high: ($errX, $errY, $errZ) mm", errX < 0.05 && errY < 0.05 && errZ < 0.05)
+        }
+    }
 }

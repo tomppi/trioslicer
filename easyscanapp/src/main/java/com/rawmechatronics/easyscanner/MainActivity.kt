@@ -113,6 +113,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
     private var laserOnlyExportResult: LaserOnlyExporter.Result? = null
     private var pendingCaptureStep: Step = Step.FUSION
     private var splatLaserSuppressed = false
+    private var engineSkipBoard = false
     /** Unsaved sessions are offered once per process. */
     private var pendingOffered = false
 
@@ -167,6 +168,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
             onStill = ::onStill,
             onStillFailed = { msg, fatal -> main.post { onStillFailed(msg, fatal) } },
         )
+        processor.rollingShutterSkewNsProvider = { camera.rollingShutterSkewNs }
         b.overlay.source = processor.results
         val initSt = settings ?: AppSettings.load(this)
         tagTracker = TagTracker(initSt.tagSizeMm).apply {
@@ -1868,6 +1870,11 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         if (inSplat != splatLaserSuppressed) {
             splatLaserSuppressed = inSplat
             processor.configure(nativeConfigForCurrentStep(st, inSplat))
+        }
+        val freehand = !expert && (wizard.step == Step.FUSION || wizard.step == Step.LASER_ONLY || wizard.step == Step.SPLAT)
+        if (freehand != engineSkipBoard) {
+            engineSkipBoard = freehand
+            processor.command(Cmd.SKIP_BOARD, if (freehand) "1" else "0")
         }
     }
 

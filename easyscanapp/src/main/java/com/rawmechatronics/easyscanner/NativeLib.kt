@@ -46,6 +46,11 @@ internal object NativeLib {
     @JvmStatic external fun nativeVioGetPoseAtFrame(
         handle: Long, timestampSec: Double, position: DoubleArray, quaternion: DoubleArray,
     ): Boolean
+    @JvmStatic external fun nativeVioGetPoseAndTwistAtFrame(
+        handle: Long, timestampSec: Double,
+        position: DoubleArray, quaternion: DoubleArray,
+        omegaCam: DoubleArray, velCam: DoubleArray,
+    ): Boolean
     @JvmStatic external fun nativeVioGetState(handle: Long, pos: DoubleArray, vel: DoubleArray, bg: DoubleArray, ba: DoubleArray, quat: DoubleArray): Boolean
 
     // Sub-pixel ArUco (DICT_4X4_50) 3D tag constellation tracker (in libsupervins_jni.so).
@@ -101,5 +106,5 @@ enum class Cmd(val code: Int) {
     SCAN_START(8), SCAN_STOP(9), CLOUD_CLEAR(10), EXPORT_PLY(11),
     FORGET_INTRINSICS(12), FORGET_PLANE(13),
     PHOTOS_START(14), PHOTOS_STOP(15), PHOTO_SNAP(16), PHOTO_ADD(17), PHOTO_FAILED(18),
-    CHECKPOINT(19), PHOTOS_OFF(20), AR_MODE(21),
+    CHECKPOINT(19), PHOTOS_OFF(20), AR_MODE(21), SKIP_BOARD(22),
 }

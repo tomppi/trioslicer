@@ -394,11 +394,11 @@ Java_com_rawmechatronics_easyscanner_NativeLib_nativeVioGetState(
   return JNI_TRUE;
 }
 
-extern "C" JNIEXPORT jboolean JNICALL
-Java_com_rawmechatronics_easyscanner_NativeLib_nativeVioGetPoseAtFrame(
-    JNIEnv *env, jclass, jlong h, jdouble ts, jdoubleArray posJ, jdoubleArray quatJ) {
-  auto *st = reinterpret_cast<VioState *>(h);
-  if (!st || !std::isfinite(ts)) return JNI_FALSE;
+static bool computePoseAndTwistAtFrame(
+    VioState *st, double ts,
+    Eigen::Vector3d &p_cam, Eigen::Vector4d &q_cam,
+    Eigen::Vector3d *omega_cam_out, Eigen::Vector3d *vel_cam_out) {
+  if (!st || !std::isfinite(ts)) return false;
 
   bool is_init = false;
   double base_cam_ts = -1.0;
@@ -423,26 +423,29 @@ Java_com_rawmechatronics_easyscanner_NativeLib_nativeVioGetPoseAtFrame(
     g_vec = Eigen::Vector3d(0.0, 0.0, st->cfg.g_norm);
   }
   if (!is_init || base_cam_ts <= 0.0 || ts < base_cam_ts || (ts - base_cam_ts) > 0.40) {
-    return JNI_FALSE;
+    return false;
   }
-  if (!p_IinW.allFinite() || !R_WI.allFinite() || !v_IinW.allFinite()) return JNI_FALSE;
+  if (!p_IinW.allFinite() || !R_WI.allFinite() || !v_IinW.allFinite()) return false;
+
+  Eigen::Vector3d latest_gyr = bg;
+  bool have_gyr = false;
 
   // On 30 Hz camera frames between ~12-15 Hz async visual solves, propagate the latest
   // optimized state forward to exact camera timestamp ts + td using buffered 480 Hz IMU.
-  if (ts > base_cam_ts + 1e-6) {
-    const double t_start = base_cam_ts + td_now;
-    const double t_end = ts + td_now;
-    std::vector<ImuSample> seg;
-    double covered_ts = t_start;
-    {
-      std::unique_lock<std::mutex> ilk(st->imu_mtx);
+  const double t_start = base_cam_ts + td_now;
+  const double t_end = ts + td_now;
+  std::vector<ImuSample> seg;
+  double covered_ts = t_start;
+  {
+    std::unique_lock<std::mutex> ilk(st->imu_mtx);
+    if (ts > base_cam_ts + 1e-6) {
       if (st->last_imu_ts < t_end && (t_end - st->last_imu_ts) <= 0.025) {
         st->imu_ready.wait_for(ilk, std::chrono::milliseconds(6), [&] {
           return st->shutting_down.load(std::memory_order_relaxed) || st->last_imu_ts >= t_end;
         });
       }
-      if (st->shutting_down.load(std::memory_order_relaxed)) return JNI_FALSE;
-      if (st->last_imu_ts < t_end - 0.015) return JNI_FALSE;
+      if (st->shutting_down.load(std::memory_order_relaxed)) return false;
+      if (st->last_imu_ts < t_end - 0.015) return false;
       covered_ts = std::min(t_end, st->last_imu_ts);
       for (const auto &s : st->recent_imu) {
         if (s.ts > t_start && s.ts <= covered_ts) seg.push_back(s);
@@ -452,44 +455,96 @@ Java_com_rawmechatronics_easyscanner_NativeLib_nativeVioGetPoseAtFrame(
         }
       }
     }
-    if (!seg.empty()) {
-      double prev_t = t_start;
-      Eigen::Vector3d prev_acc = seg.front().acc;
-      Eigen::Vector3d prev_gyr = seg.front().gyr;
-      Eigen::Quaterniond q(R_WI);
-      for (size_t i = 0; i < seg.size(); ++i) {
-        const double cur_t = std::min(seg[i].ts, covered_ts);
-        const double dt = cur_t - prev_t;
-        if (dt > 0.0 && dt < 0.05) {
-          const Eigen::Vector3d un_acc_0 = q * (prev_acc - ba) - g_vec;
-          const Eigen::Vector3d un_gyr = 0.5 * (prev_gyr + seg[i].gyr) - bg;
-          q = q * Utility::deltaQ(un_gyr * dt);
-          q.normalize();
-          const Eigen::Vector3d un_acc_1 = q * (seg[i].acc - ba) - g_vec;
-          const Eigen::Vector3d un_acc = 0.5 * (un_acc_0 + un_acc_1);
-          p_IinW += dt * v_IinW + 0.5 * dt * dt * un_acc;
-          v_IinW += dt * un_acc;
+    if (seg.empty() && !st->recent_imu.empty()) {
+      // Grab the nearest gyro sample around t_end for instantaneous camera twist.
+      double best_dt = 1e9;
+      for (auto it = st->recent_imu.rbegin(); it != st->recent_imu.rend(); ++it) {
+        const double adt = std::abs(it->ts - t_end);
+        if (adt < best_dt) {
+          best_dt = adt;
+          latest_gyr = it->gyr;
+          have_gyr = true;
+        } else if (it->ts < t_end - 0.02) {
+          break;
         }
-        prev_t = cur_t;
-        prev_acc = seg[i].acc;
-        prev_gyr = seg[i].gyr;
-        if (cur_t >= covered_ts) break;
       }
-      R_WI = q.toRotationMatrix();
     }
   }
+  if (!seg.empty()) {
+    double prev_t = t_start;
+    Eigen::Vector3d prev_acc = seg.front().acc;
+    Eigen::Vector3d prev_gyr = seg.front().gyr;
+    Eigen::Quaterniond q(R_WI);
+    for (size_t i = 0; i < seg.size(); ++i) {
+      const double cur_t = std::min(seg[i].ts, covered_ts);
+      const double dt = cur_t - prev_t;
+      if (dt > 0.0 && dt < 0.05) {
+        const Eigen::Vector3d un_acc_0 = q * (prev_acc - ba) - g_vec;
+        const Eigen::Vector3d un_gyr = 0.5 * (prev_gyr + seg[i].gyr) - bg;
+        q = q * Utility::deltaQ(un_gyr * dt);
+        q.normalize();
+        const Eigen::Vector3d un_acc_1 = q * (seg[i].acc - ba) - g_vec;
+        const Eigen::Vector3d un_acc = 0.5 * (un_acc_0 + un_acc_1);
+        p_IinW += dt * v_IinW + 0.5 * dt * dt * un_acc;
+        v_IinW += dt * un_acc;
+      }
+      prev_t = cur_t;
+      prev_acc = seg[i].acc;
+      prev_gyr = seg[i].gyr;
+      latest_gyr = seg[i].gyr;
+      have_gyr = true;
+      if (cur_t >= covered_ts) break;
+    }
+    R_WI = q.toRotationMatrix();
+  }
 
-  Eigen::Vector3d p_cam;
-  Eigen::Vector4d q_cam;
   supervins::superVinsBodyToEasyScanCamera(R_WI, p_IinW, R_IC, t_IC, p_cam, q_cam);
   if (!p_cam.allFinite() || !q_cam.allFinite()) {
     __android_log_print(ANDROID_LOG_WARN, VTAG, "SuperVINS pose non-finite, suppressing");
-    return JNI_FALSE;
+    return false;
   }
+  if (omega_cam_out && vel_cam_out) {
+    const Eigen::Vector3d omega_I = have_gyr ? Eigen::Vector3d(latest_gyr - bg) : Eigen::Vector3d::Zero();
+    const Eigen::Matrix3d R_WC = R_WI * R_IC;
+    const Eigen::Vector3d omega_C = R_IC.transpose() * omega_I;
+    const Eigen::Vector3d v_cam_W = v_IinW + R_WI * omega_I.cross(t_IC);
+    const Eigen::Vector3d vel_C = R_WC.transpose() * v_cam_W;
+    *omega_cam_out = omega_C.allFinite() ? omega_C : Eigen::Vector3d::Zero();
+    *vel_cam_out = vel_C.allFinite() ? vel_C : Eigen::Vector3d::Zero();
+  }
+  return true;
+}
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_rawmechatronics_easyscanner_NativeLib_nativeVioGetPoseAtFrame(
+    JNIEnv *env, jclass, jlong h, jdouble ts, jdoubleArray posJ, jdoubleArray quatJ) {
+  auto *st = reinterpret_cast<VioState *>(h);
+  Eigen::Vector3d p_cam;
+  Eigen::Vector4d q_cam;
+  if (!computePoseAndTwistAtFrame(st, ts, p_cam, q_cam, nullptr, nullptr)) return JNI_FALSE;
   jdouble pos[3] = {p_cam.x(), p_cam.y(), p_cam.z()};
   jdouble quat[4] = {q_cam(0), q_cam(1), q_cam(2), q_cam(3)};
   env->SetDoubleArrayRegion(posJ, 0, 3, pos);
   env->SetDoubleArrayRegion(quatJ, 0, 4, quat);
+  return JNI_TRUE;
+}
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_rawmechatronics_easyscanner_NativeLib_nativeVioGetPoseAndTwistAtFrame(
+    JNIEnv *env, jclass, jlong h, jdouble ts,
+    jdoubleArray posJ, jdoubleArray quatJ, jdoubleArray omegaCamJ, jdoubleArray velCamJ) {
+  auto *st = reinterpret_cast<VioState *>(h);
+  Eigen::Vector3d p_cam, omega_cam, vel_cam;
+  Eigen::Vector4d q_cam;
+  if (!computePoseAndTwistAtFrame(st, ts, p_cam, q_cam, &omega_cam, &vel_cam)) return JNI_FALSE;
+  jdouble pos[3] = {p_cam.x(), p_cam.y(), p_cam.z()};
+  jdouble quat[4] = {q_cam(0), q_cam(1), q_cam(2), q_cam(3)};
+  jdouble om[3] = {omega_cam.x(), omega_cam.y(), omega_cam.z()};
+  jdouble vl[3] = {vel_cam.x(), vel_cam.y(), vel_cam.z()};
+  env->SetDoubleArrayRegion(posJ, 0, 3, pos);
+  env->SetDoubleArrayRegion(quatJ, 0, 4, quat);
+  env->SetDoubleArrayRegion(omegaCamJ, 0, 3, om);
+  env->SetDoubleArrayRegion(velCamJ, 0, 3, vl);
   return JNI_TRUE;
 }
 

@@ -354,24 +354,36 @@ class VioRunner(private val ctx: Context) : SensorEventListener {
     override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {}
 
     /**
-     * Feed the current Camera2 Y-plane and immediately return its world-to-camera pose
-     * (480 Hz IMU-propagated from the latest SuperVINS state) without blocking the 30 Hz
-     * camera/laser thread. Heavy XFeat + LighterGlue + Ceres visual solves run asynchronously
-     * at ~12–15 Hz on `vio-vis`.
+     * Immediately returns the world-to-camera pose and instantaneous camera-frame twist
+     * `(omegaCamOut [rad/s], velCamOut [m/s])` at [timestampNs] via 480 Hz IMU propagation
+     * without blocking the 30 Hz camera/laser thread.
      */
-    fun submitFrame(
-        yBuf: ByteBuffer, yStride: Int,
-        width: Int, height: Int, timestampNs: Long,
+    fun getPoseAndTwistAtFrame(
+        timestampNs: Long,
+        omegaCamOut: DoubleArray,
+        velCamOut: DoubleArray,
     ): DoubleArray? {
         if (!tracking) { lastKp = null; return null }
         if (vio == 0L || sp == 0L) return null
         val timestampSec = timestampNs * 1e-9
-        if (!(timestampSec > lastFrameTs)) return null  // duplicate/reversed camera frames
+        if (!(timestampSec > lastFrameTs)) return null
         lastFrameTs = timestampSec
+        return if (initialized) cameraPoseAndTwistAtFrame(timestampSec, omegaCamOut, velCamOut) else null
+    }
 
-        val vh = visualHandler
-        if (vh != null &&
-            (lastVisualDispatchTs < 0.0 || (timestampSec - lastVisualDispatchTs) >= VISUAL_FRAME_MIN_DT_SEC) &&
+    /**
+     * Dispatches the current Camera2 Y-plane onto `vio-vis` (~12–15 Hz) AFTER laser detection
+     * has updated `setLaserPixels` / `setLaserLineFromPixels` for this exact frame (eliminating
+     * the 1-frame laser-mask lag during handheld motion).
+     */
+    fun dispatchVisualFrame(
+        yBuf: ByteBuffer, yStride: Int,
+        width: Int, height: Int, timestampNs: Long,
+    ) {
+        if (!tracking || vio == 0L || sp == 0L) return
+        val timestampSec = timestampNs * 1e-9
+        val vh = visualHandler ?: return
+        if ((lastVisualDispatchTs < 0.0 || (timestampSec - lastVisualDispatchTs) >= VISUAL_FRAME_MIN_DT_SEC) &&
             visualBusy.compareAndSet(false, true)
         ) {
             val yDup = yBuf.duplicate().also { it.rewind() }
@@ -389,8 +401,18 @@ class VioRunner(private val ctx: Context) : SensorEventListener {
             }
             if (!posted) visualBusy.set(false)
         }
+    }
 
-        return if (initialized) cameraPoseAtFrame(timestampSec) else null
+    /** Convenience wrapper for callers that submit and query pose in one step. */
+    fun submitFrame(
+        yBuf: ByteBuffer, yStride: Int,
+        width: Int, height: Int, timestampNs: Long,
+    ): DoubleArray? {
+        val omega = DoubleArray(3)
+        val vel = DoubleArray(3)
+        val pose = getPoseAndTwistAtFrame(timestampNs, omega, vel)
+        dispatchVisualFrame(yBuf, yStride, width, height, timestampNs)
+        return pose
     }
 
     /** Runs XFeat + LighterGlue + Ceres optimization off the 30 Hz camera thread. */
@@ -431,10 +453,8 @@ class VioRunner(private val ctx: Context) : SensorEventListener {
             val x = feat[1 + i * 2]
             val yy = feat[2 + i * 2]
             var ok = true
-            if (bandOn) {
-                val d = bandNx * (x - bandCx) + bandNy * (yy - bandCy)
-                if (kotlin.math.abs(d) < bandHw) ok = false
-            } else if (lpx.isNotEmpty() && lw > 0 && lh > 0) {
+            // Prefer exact per-pixel curved laser mask when available; fall back to line band only if empty.
+            if (lpx.isNotEmpty() && lw > 0 && lh > 0) {
                 val sx = 640f / lw
                 val sy = 480f / lh
                 val r2 = 14f * 14f
@@ -445,6 +465,9 @@ class VioRunner(private val ctx: Context) : SensorEventListener {
                     if (dx * dx + dy * dy < r2) { ok = false; break }
                     p += 2
                 }
+            } else if (bandOn) {
+                val d = bandNx * (x - bandCx) + bandNy * (yy - bandCy)
+                if (kotlin.math.abs(d) < bandHw) ok = false
             }
             keep[i] = ok
             if (ok) nKeep++
@@ -566,8 +589,12 @@ class VioRunner(private val ctx: Context) : SensorEventListener {
         }
     }
 
-    /** World-to-camera 4x4 matrix for this camera timestamp, not the latest available pose. */
-    private fun cameraPoseAtFrame(timestampSec: Double): DoubleArray? {
+    /** World-to-camera 4x4 matrix plus instantaneous camera-frame twist at [timestampSec]. */
+    private fun cameraPoseAndTwistAtFrame(
+        timestampSec: Double,
+        omegaCamOut: DoubleArray,
+        velCamOut: DoubleArray,
+    ): DoubleArray? {
         val p = DoubleArray(3)
         val q = DoubleArray(4)
         val ok: Boolean
@@ -575,7 +602,7 @@ class VioRunner(private val ctx: Context) : SensorEventListener {
         rl.lock()
         try {
             val h = vio
-            ok = h != 0L && NativeLib.nativeVioGetPoseAtFrame(h, timestampSec, p, q)
+            ok = h != 0L && NativeLib.nativeVioGetPoseAndTwistAtFrame(h, timestampSec, p, q, omegaCamOut, velCamOut)
         } finally {
             rl.unlock()
         }
@@ -626,6 +653,28 @@ class VioRunner(private val ctx: Context) : SensorEventListener {
         laserPx = px
         laserW = w
         laserH = h
+        if (px.size >= 4 && w > 0 && h > 0) {
+            // Fit exact image-pixel PCA line so C++ SuperVINS laser exclusion band receives
+            // true pixel coordinates (never board-millimetre coordinates from H.LASER_MEAN_X/Y).
+            val n = px.size / 2
+            var mx = 0.0
+            var my = 0.0
+            for (i in 0 until n) {
+                mx += px[i * 2]
+                my += px[i * 2 + 1]
+            }
+            mx /= n; my /= n
+            var sxx = 0.0; var syy = 0.0; var sxy = 0.0
+            for (i in 0 until n) {
+                val dx = px[i * 2] - mx
+                val dy = px[i * 2 + 1] - my
+                sxx += dx * dx; syy += dy * dy; sxy += dx * dy
+            }
+            val angleDeg = Math.toDegrees(0.5 * Math.atan2(2.0 * sxy, sxx - syy)).toFloat()
+            setLaserLine(mx.toFloat(), my.toFloat(), angleDeg, 2, w, h)
+        } else {
+            setLaserLine(0f, 0f, 0f, 0, w, h)
+        }
     }
 
     /** Feed calibrated camera-frame 3D laser points (mm) into SuperVINS Ceres for tight metric scale locking. */

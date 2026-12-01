@@ -251,6 +251,9 @@ class CameraController(
     /** Autofocus had settled (or the focus is manual) at [focusDiopters]. */
     @Volatile var focusSettled = false
         private set
+    /** Measured hardware rolling-shutter readout duration from row 0 to row H-1 (ns), 0 if unavailable. */
+    @Volatile var rollingShutterSkewNs: Long = 0L
+        private set
 
     private val frameCallback = object : CameraCaptureSession.CaptureCallback() {
         override fun onCaptureCompleted(session: CameraCaptureSession, request: CaptureRequest, result: TotalCaptureResult) {
@@ -258,6 +261,9 @@ class CameraController(
             focusDiopters = result.get(CaptureResult.LENS_FOCUS_DISTANCE)
             focusSettled = request.get(CaptureRequest.CONTROL_AF_MODE) == CameraMetadata.CONTROL_AF_MODE_OFF ||
                 af == CaptureResult.CONTROL_AF_STATE_PASSIVE_FOCUSED || af == CaptureResult.CONTROL_AF_STATE_FOCUSED_LOCKED
+            result.get(CaptureResult.SENSOR_ROLLING_SHUTTER_SKEW)?.let { skew ->
+                if (skew in 1_000_000L..40_000_000L) rollingShutterSkewNs = skew
+            }
         }
     }
 

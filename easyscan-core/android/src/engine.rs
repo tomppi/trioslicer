@@ -62,6 +62,8 @@ pub mod cmd {
     pub const PHOTOS_OFF: i32 = 20;
     /// arg: "1"/"0" - pose comes from ARCore, skip the plane-camera-model gate
     pub const AR_MODE: i32 = 21;
+    /// arg: "1"/"0" - freehand VIO/Tags capture: skip ChArUco board detection and use full-frame laser ROI
+    pub const SKIP_BOARD: i32 = 22;
 }
 
 /// The Z-up cloud a session keeps next to orbiter-native's `laser.ply`.
@@ -148,6 +150,8 @@ pub struct Engine {
     scan_on: bool,
     /// Pose comes from an external tracker (ARCore): no board, plane model check skipped.
     ar_mode: bool,
+    /// Freehand VIO/Tags capture: skip per-frame ChArUco board detection and keep full-frame laser ROI.
+    skip_board: bool,
     cloud: PointCloud,
     /// Frame number that produced each cloud point (same order as the cloud).
     point_frames: Vec<u32>,
@@ -200,6 +204,7 @@ impl Engine {
             plane_solved_at: 0,
             scan_on: false,
             ar_mode: false,
+            skip_board: false,
             cloud_unsaved: false,
             preview: Vec::new(),
             frame_no: 0,
@@ -358,6 +363,8 @@ impl Engine {
             (n, pose_res, t0.elapsed())
         } else if let Some((pose, _, _)) = ar {
             (0usize, Some(PoseResult { pose, reproj_rms: f64::NAN, margin: None }), t0.elapsed())
+        } else if self.skip_board && !self.calib_active && !self.plane_active {
+            (0usize, None, t0.elapsed())
         } else {
             // the luma plane IS the grey image ArUco wants - wrapped, not copied
             let gray = unsafe {
@@ -828,6 +835,10 @@ impl Engine {
             cmd::AR_MODE => {
                 self.ar_mode = arg != "0";
                 format!("AR pose mode {}", if self.ar_mode { "on" } else { "off" })
+            }
+            cmd::SKIP_BOARD => {
+                self.skip_board = arg != "0";
+                format!("freehand skip-board {}", if self.skip_board { "on" } else { "off" })
             }
             cmd::EXPORT_PLY => self.export_ply(arg),
             cmd::PHOTOS_START => self.open_photos(arg),
