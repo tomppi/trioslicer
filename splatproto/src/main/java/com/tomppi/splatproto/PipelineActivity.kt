@@ -1014,9 +1014,12 @@ class PipelineActivity : ComponentActivity() {
             }
             withContext(Dispatchers.Main) {
                 fuseRes.onSuccess { out ->
-                    val parts = ArrayList<String>(8)
+                    val parts = ArrayList<String>(9)
                     if (out.triangles > 0) parts += "${out.triangles} tris (${String.format(Locale.US, "%.2g", out.voxelMm)} mm)"
                     if (out.laserPoints > 0) parts += "${out.laserPoints} laser"
+                    if (out.postIcpMedianMm > 0f) {
+                        parts += String.format(Locale.US, "ICP %.2f→%.2f mm", out.preIcpMedianMm, out.postIcpMedianMm)
+                    }
                     if (out.mvsPoints > 0) parts += "${out.mvsPoints} MVS"
                     if (out.splatPoints > 0) parts += "${out.splatPoints} splat surfels"
                     if (out.laserPoints > 0) parts += String.format(Locale.US, "scale %.3fx", out.laserScale)
@@ -1083,10 +1086,12 @@ class PipelineActivity : ComponentActivity() {
             }
             withContext(Dispatchers.Main) {
                 res.onSuccess { out ->
-                    val parts = ArrayList<String>(8)
+                    val parts = ArrayList<String>(9)
                     if (out.triangles > 0) parts += "${out.triangles} tris (${String.format(Locale.US, "%.2g", out.voxelMm)} mm)"
                     if (out.laserPoints > 0) parts += "${out.laserPoints} laser pts"
-                    if (out.vioAnchoredFrames > 0) parts += "${out.vioAnchoredFrames} VIO-anchored"
+                    if (out.postIcpMedianMm > 0f) {
+                        parts += String.format(Locale.US, "ICP %.2f→%.2f mm", out.preIcpMedianMm, out.postIcpMedianMm)
+                    }
                     parts += "${out.mvsPoints} MVS pts"
                     if (out.splatPoints > 0) parts += "${out.splatPoints} splat surfels"
                     if (out.laserPoints > 0) {

@@ -548,7 +548,7 @@ public:
 
     int integrateLaserFrame(
         const Pose& pose, const float* laserCamM, int numPoints,
-        float laserWeightVal = 8.0f, const uint8_t* rgb = nullptr
+        float laserWeightVal = 8.0f, const uint8_t* rgb = nullptr, const float* pointWeights = nullptr
     ) {
         std::lock_guard<std::mutex> g(mu_);
         double cx, cy, cz;
@@ -559,6 +559,8 @@ public:
         for (int i = 0; i < numPoints; ++i) {
             double lx = laserCamM[i * 3], ly = laserCamM[i * 3 + 1], lz = laserCamM[i * 3 + 2];
             if (!std::isfinite(lx) || !std::isfinite(ly) || !std::isfinite(lz) || lz <= 0.04 || lz > maxDepth_) continue;
+            float ptScale = pointWeights ? std::clamp(pointWeights[i], 0.05f, 2.0f) : 1.0f;
+            float baseW = laserWeightVal * ptScale;
             uint8_t cr = rgb ? rgb[i * 3] : 0;
             uint8_t cg = rgb ? rgb[i * 3 + 1] : 0;
             uint8_t cb = rgb ? rgb[i * 3 + 2] : 0;
@@ -607,7 +609,7 @@ public:
                             if (!blk) continue;
                             int blx = floorMod8(gx), bly = floorMod8(gy), blz = floorMod8(gz);
                             int vIdx = localIdx(blx, bly, blz);
-                            float effW = laserWeightVal * triW;
+                            float effW = baseW * triW;
                             float prevW = blk->weight[vIdx];
                             blk->tsdf[vIdx] = prevW <= 0.0f ? tsdfSample : (blk->tsdf[vIdx] * prevW + tsdfSample * effW) / (prevW + effW);
                             blk->weight[vIdx] = std::min(kMaxVoxelWeight, prevW + effW);
@@ -705,7 +707,9 @@ public:
                             int blx = floorMod8(gx), bly = floorMod8(gy), blz = floorMod8(gz);
                             int vIdx = localIdx(blx, bly, blz);
                             float prevLW = blk->laserWeight[vIdx];
-                            float effW = (prevLW > 2.0f ? pointWeight * 0.08f : pointWeight) * triW;
+                            // Require multi-sweep laser consensus (prevLW > 6.0) before damping MVS/Splat
+                            // down to 12%, so a single noisy pass cannot override agreeing multi-view geometry.
+                            float effW = (prevLW > 6.0f ? pointWeight * 0.12f : pointWeight) * triW;
                             float prevW = blk->weight[vIdx];
                             blk->tsdf[vIdx] = prevW <= 0.0f ? tsdfSample : (blk->tsdf[vIdx] * prevW + tsdfSample * effW) / (prevW + effW);
                             blk->weight[vIdx] = std::min(kMaxVoxelWeight, prevW + effW);
@@ -1122,19 +1126,97 @@ public:
         return out;
     }
 
+    /**
+     * Prunes tiny disconnected floating voxel islands using O(T) iterative Union-Find.
+     * Keeps the main scanned object plus any genuine secondary body >= 2% of the largest
+     * component (at least 64 triangles); leaves tiny synthetic meshes (< 128 tris) untouched.
+     */
+    static void pruneSmallIslands(ExtractedMesh& m) {
+        const size_t vc = m.verts.size();
+        const size_t fc = m.indices.size() / 3;
+        if (vc == 0 || fc < 128) return;
+
+        std::vector<uint32_t> parent(vc);
+        for (size_t i = 0; i < vc; ++i) parent[i] = static_cast<uint32_t>(i);
+        auto findRoot = [&](uint32_t x) {
+            while (parent[x] != x) {
+                parent[x] = parent[parent[x]];
+                x = parent[x];
+            }
+            return x;
+        };
+        auto unite = [&](uint32_t a, uint32_t b) {
+            uint32_t ra = findRoot(a), rb = findRoot(b);
+            if (ra != rb) parent[rb] = ra;
+        };
+        for (size_t i = 0; i < fc; ++i) {
+            uint32_t a = m.indices[i * 3];
+            uint32_t b = m.indices[i * 3 + 1];
+            uint32_t c = m.indices[i * 3 + 2];
+            if (a < vc && b < vc && c < vc) {
+                unite(a, b);
+                unite(b, c);
+            }
+        }
+        std::unordered_map<uint32_t, uint32_t> compTris;
+        compTris.reserve(1024);
+        uint32_t maxComp = 0;
+        for (size_t i = 0; i < fc; ++i) {
+            uint32_t a = m.indices[i * 3];
+            if (a >= vc) continue;
+            uint32_t cnt = ++compTris[findRoot(a)];
+            if (cnt > maxComp) maxComp = cnt;
+        }
+        if (maxComp < 128) return;
+        const uint32_t minKeep = std::max<uint32_t>(64, maxComp / 50);
+
+        std::vector<uint32_t> remap(vc, UINT32_MAX);
+        std::vector<GpuVertex> newVerts;
+        std::vector<uint32_t> newIndices;
+        newVerts.reserve(vc);
+        newIndices.reserve(m.indices.size());
+        for (size_t i = 0; i < fc; ++i) {
+            uint32_t a = m.indices[i * 3];
+            uint32_t b = m.indices[i * 3 + 1];
+            uint32_t c = m.indices[i * 3 + 2];
+            if (a >= vc || b >= vc || c >= vc) continue;
+            auto it = compTris.find(findRoot(a));
+            if (it == compTris.end() || it->second < minKeep) continue;
+            uint32_t tri[3] = { a, b, c };
+            for (int k = 0; k < 3; ++k) {
+                uint32_t oldIdx = tri[k];
+                uint32_t nv = remap[oldIdx];
+                if (nv == UINT32_MAX) {
+                    nv = static_cast<uint32_t>(newVerts.size());
+                    remap[oldIdx] = nv;
+                    newVerts.push_back(m.verts[oldIdx]);
+                }
+                newIndices.push_back(nv);
+            }
+        }
+        if (!newIndices.empty()) {
+            m.verts.swap(newVerts);
+            m.indices.swap(newIndices);
+        }
+    }
+
     int writeMeshPlyDualContouring(const std::string& path, bool toMillimetres) {
         ExtractedMesh m = extractDualContouringMesh();
+        pruneSmallIslands(m);
         return writeMeshPlyFrom(m, path, toMillimetres);
     }
 
     int writeMeshStlDualContouring(const std::string& path, bool toMillimetres) {
         ExtractedMesh m = extractDualContouringMesh();
+        pruneSmallIslands(m);
         return writeMeshStlFrom(m, path, toMillimetres);
     }
 
     /** Writes binary little-endian mesh PLY directly from native C++ memory (0 B Java heap). */
     int writeMeshPly(const std::string& path, bool toMillimetres) {
-        return writeMeshPlyFrom(extractMesh(), path, toMillimetres);
+        ExtractedMesh m = extractMesh();
+        pruneSmallIslands(m);
+        return writeMeshPlyFrom(m, path, toMillimetres);
     }
 
     int writeMeshPlyFrom(const ExtractedMesh& m, const std::string& path, bool toMillimetres) {
@@ -1197,7 +1279,9 @@ public:
 
     /** Writes a binary little-endian STL directly from native C++ memory (0 B Java heap). */
     int writeMeshStl(const std::string& path, bool toMillimetres) {
-        return writeMeshStlFrom(extractMesh(), path, toMillimetres);
+        ExtractedMesh m = extractMesh();
+        pruneSmallIslands(m);
+        return writeMeshStlFrom(m, path, toMillimetres);
     }
 
     int writeMeshStlFrom(const ExtractedMesh& m, const std::string& path, bool toMillimetres) {

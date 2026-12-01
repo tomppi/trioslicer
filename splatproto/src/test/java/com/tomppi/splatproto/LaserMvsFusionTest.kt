@@ -668,4 +668,125 @@ class LaserMvsFusionTest {
         assertEquals("drifted frame must be rejected completely", 1, kept.size)
         assertEquals("only the 8 on-object points must survive from the good frame", 8, kept[0].pointsCamM.size / 3)
     }
+
+    /** Helper: builds a 3-face orthogonal corner (XY, XZ, YZ planes) in metres with exact unit normals. */
+    private fun buildThreeFaceCornerCloud(scaleDiv: Double = 1.0): LaserMvsFusion.DenseCloud {
+        val pts = ArrayList<Float>()
+        val rgbs = ArrayList<Byte>()
+        val s = (1.0 / scaleDiv).toFloat()
+        fun addPt(x: Float, y: Float, z: Float, nx: Float, ny: Float, nz: Float) {
+            pts.add(x * s); pts.add(y * s); pts.add(z * s)
+            pts.add(nx); pts.add(ny); pts.add(nz)
+            rgbs.add(180.toByte()); rgbs.add(180.toByte()); rgbs.add(180.toByte())
+        }
+        val g = 25
+        for (a in 0 until g) {
+            for (b in 0 until g) {
+                val u = -0.06f + a * (0.12f / (g - 1))
+                val v = -0.06f + b * (0.12f / (g - 1))
+                // Face 1: back wall z = 0.40, normal (0, 0, -1)
+                addPt(u, v, 0.40f, 0f, 0f, -1f)
+                // Face 2: right wall x = 0.06, normal (-1, 0, 0)
+                addPt(0.06f, u, 0.34f + (v + 0.06f) * 0.5f, -1f, 0f, 0f)
+                // Face 3: floor y = 0.06, normal (0, -1, 0)
+                addPt(u, 0.06f, 0.34f + (v + 0.06f) * 0.5f, 0f, -1f, 0f)
+            }
+        }
+        return LaserMvsFusion.DenseCloud(pts.toFloatArray(), rgbs.toByteArray(), pts.size / 6, hasNormals = true)
+    }
+
+    @Test
+    fun estimateUnbiasedLaserScaleRecoversExactMetricScale() {
+        // Dense cloud is in COLMAP units where 1 unit = 1.25 m (true laserScale = 1.25).
+        val trueScale = 1.25
+        val rawDense = buildThreeFaceCornerCloud(scaleDiv = trueScale)
+        val camPose = poseFromCentreAndYawZ(0.0, 0.0, 0.0, 0.0)
+        // Exact metric laser points on back wall z = 0.40 m.
+        val laserPts = FloatArray(100 * 3)
+        for (i in 0 until 100) {
+            val ix = i % 10; val iy = i / 10
+            laserPts[i * 3] = -0.04f + ix * 0.008f
+            laserPts[i * 3 + 1] = -0.04f + iy * 0.008f
+            laserPts[i * 3 + 2] = 0.40f
+        }
+        val kf = LaserMvsFusion.LaserFrame(0, 100L, camPose, laserPts, null, null, isExactKeyframe = true)
+        // Start from a biased initial guess (1.30 = 4% off) and verify unbiased P2P converges to 1.25!
+        val refined = LaserMvsFusion.estimateUnbiasedLaserScale(listOf(kf), rawDense, initialScale = 1.30)
+        assertEquals(trueScale, refined, 0.005)
+    }
+
+    @Test
+    fun refineLaserExtrinsicsRecoversSystematicMountShiftToSubMillimetre() {
+        val dense = buildThreeFaceCornerCloud(scaleDiv = 1.0)
+        val surface = LaserMvsFusion.SurfaceIndex.fromClouds(dense, null, cellM = 0.006)
+        // Inject a real systematic camera-frame laser mount offset: (+2.0 mm X, +1.5 mm Y, +3.5 mm Z).
+        val offX = 0.0020f; val offY = 0.0015f; val offZ = 0.0035f
+        val trueShiftMm = kotlin.math.sqrt(2.0 * 2.0 + 1.5 * 1.5 + 3.5 * 3.5)
+
+        val frames = ArrayList<LaserMvsFusion.LaserFrame>()
+        val camPoses = listOf(
+            poseFromCentreAndYawZ(0.00, 0.00, 0.00, 0.0),
+            poseFromCentreAndYawZ(-0.02, -0.01, 0.00, 0.0),
+            poseFromCentreAndYawZ(0.01, -0.02, 0.00, 0.0),
+            poseFromCentreAndYawZ(-0.01, 0.01, 0.00, 0.0),
+        )
+        for ((idx, cp) in camPoses.withIndex()) {
+            val pts = ArrayList<Float>()
+            fun emitWorld(wx: Float, wy: Float, wz: Float) {
+                // Convert true world point to camera frame, then add systematic mount offset!
+                val cx = (cp.r[0] * wx + cp.r[1] * wy + cp.r[2] * wz + cp.t[0]).toFloat() + offX
+                val cy = (cp.r[3] * wx + cp.r[4] * wy + cp.r[5] * wz + cp.t[1]).toFloat() + offY
+                val cz = (cp.r[6] * wx + cp.r[7] * wy + cp.r[8] * wz + cp.t[2]).toFloat() + offZ
+                pts.add(cx); pts.add(cy); pts.add(cz)
+            }
+            for (k in 0 until 20) {
+                val u = -0.04f + k * 0.004f
+                emitWorld(u, -0.01f, 0.40f)
+                emitWorld(0.06f, u, 0.365f)
+                emitWorld(u, 0.06f, 0.365f)
+            }
+            frames += LaserMvsFusion.LaserFrame(idx * 10, idx * 100L, cp, pts.toFloatArray(), null, null, isExactKeyframe = true)
+        }
+
+        val cal = LaserMvsFusion.refineLaserExtrinsics(frames, surface)
+        assertTrue("extrinsic refinement must be accepted on systematic 4 mm shift", cal.applied)
+        assertTrue("before median must exceed 1.5 mm, was ${cal.beforeMedianMm}", cal.beforeMedianMm > 1.5)
+        assertTrue("after median must drop below 0.35 mm, was ${cal.afterMedianMm}", cal.afterMedianMm < 0.35)
+        assertEquals(trueShiftMm, cal.transMm, 0.6)
+    }
+
+    @Test
+    fun refineLaserSweepsIcpSnapsDriftedWindowAndRejectsBrokenSweep() {
+        val dense = buildThreeFaceCornerCloud(scaleDiv = 1.0)
+        val surface = LaserMvsFusion.SurfaceIndex.fromClouds(dense, null, cellM = 0.006)
+        val truePose = poseFromCentreAndYawZ(0.0, 0.0, 0.0, 0.0)
+        // Window 1 (frames 10..14): drifted by 6 mm in X, 4 mm in Y, 6 mm in Z -> ICP must snap to < 0.5 mm!
+        val driftedPose = poseFromCentreAndYawZ(0.006, 0.004, 0.006, 0.0)
+        // Window 2 (frames 100..104): corrupted 65 mm jump -> ICP must reject all 5 frames!
+        val brokenPose = poseFromCentreAndYawZ(0.065, 0.0, 0.0, 0.0)
+
+        fun makeCornerLaserPts(): FloatArray {
+            val pts = ArrayList<Float>()
+            for (k in 0 until 20) {
+                val u = -0.04f + k * 0.004f
+                pts.add(u); pts.add(-0.01f); pts.add(0.40f)
+                pts.add(0.06f); pts.add(u); pts.add(0.365f)
+                pts.add(u); pts.add(0.06f); pts.add(0.365f)
+            }
+            return pts.toFloatArray()
+        }
+        val laserPts = makeCornerLaserPts()
+        val input = ArrayList<LaserMvsFusion.LaserFrame>()
+        for (f in 10..14) input += LaserMvsFusion.LaserFrame(f, f * 33L, driftedPose, laserPts, null, null, vioAnchored = true)
+        for (f in 100..104) input += LaserMvsFusion.LaserFrame(f, f * 33L, brokenPose, laserPts, null, null, vioAnchored = true)
+
+        val summary = LaserMvsFusion.refineLaserSweepsIcp(input, surface)
+        assertEquals("only the 5 drifted-but-recoverable frames must survive", 5, summary.acceptedFrames)
+        assertEquals("all 5 corrupted 65 mm frames must be rejected", 5, summary.rejectedFrames)
+        assertTrue("post-ICP median must drop below 0.5 mm, was ${summary.postMedianMm}", summary.postMedianMm < 0.5)
+        val c = summary.frames[0].pose.centre()
+        assertEquals(truePose.centre()[0], c[0], 0.0015)
+        assertEquals(truePose.centre()[1], c[1], 0.0015)
+        assertEquals(truePose.centre()[2], c[2], 0.0015)
+    }
 }
