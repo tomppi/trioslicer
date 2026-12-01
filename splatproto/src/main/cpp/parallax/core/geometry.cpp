@@ -138,9 +138,12 @@ bool triangulateTrack(State& s, int trackId) {
     Point3D p;
     p.X = {vt.at<double>(3, 0) / hw, vt.at<double>(3, 1) / hw, vt.at<double>(3, 2) / hw};
 
+    // Known-ID ArUco corners carry a wider pre-BA reprojection gate so 360-degree loop-closure
+    // observations survive initial VIO drift and pull the trajectory shut during bundle adjustment.
+    const double maxErr = tr.markerId >= 0 ? std::max(s.opt.maxReprojError, 25.0) : s.opt.maxReprojError;
     std::vector<Observation> good;
     for (const auto& o : obs)
-        if (reprojectionError(s, p, o) < s.opt.maxReprojError) good.push_back(o);
+        if (reprojectionError(s, p, o) < maxErr) good.push_back(o);
     if (good.size() < 2) return false;
 
     double maxAngle = 0;
@@ -152,6 +155,8 @@ bool triangulateTrack(State& s, int trackId) {
 
     p.obs = good;
     p.track = trackId;
+    p.markerId = tr.markerId;
+    p.markerCorner = tr.markerCorner;
     tr.point = int(s.points.size());
     s.points.push_back(p);
     return true;

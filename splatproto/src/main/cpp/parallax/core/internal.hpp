@@ -46,6 +46,8 @@ struct Observation {
 struct Track {
     std::vector<Observation> elements;  // every feature of this track, registered or not
     int point = -1;                     // index into State::points, or -1
+    int markerId = -1;                  // ArUco marker ID (>= 0) for sub-pixel tag corner tracks
+    int markerCorner = -1;              // corner index 0..3 of the marker
 };
 
 struct Point3D {
@@ -53,6 +55,8 @@ struct Point3D {
     cv::Vec3b color = {200, 200, 200};  // RGB
     std::vector<Observation> obs;       // observations used in the model
     int track = -1;
+    int markerId = -1;                  // ArUco marker ID (>= 0) when this 3D point is a marker corner
+    int markerCorner = -1;              // corner index 0..3
     bool valid = true;
 };
 
@@ -109,6 +113,13 @@ struct BAOptions {
     bool refineIntrinsics = false;
     int maxIterations = 15;
     double huberPx = 2.0;
+    // Higher reprojection weight for sub-pixel ArUco marker corners vs ordinary SIFT keypoints.
+    double markerCornerWeight = 4.0;
+    // When true (model is in metric metres and opt.markerSizeMm > 0), enforce rigid metric
+    // square geometry on every 4-corner ArUco marker directly inside bundle adjustment.
+    bool rigidMarkerAnchors = false;
+    double markerAnchorSigmaM = 0.0005;  // 0.5 mm corner rigidity sigma
+    int* outRigidMarkers = nullptr;      // optional: receives number of active rigid marker anchors
 };
 double bundleAdjust(State& s, const BAOptions& o);  // returns RMS reprojection error, pixels
 

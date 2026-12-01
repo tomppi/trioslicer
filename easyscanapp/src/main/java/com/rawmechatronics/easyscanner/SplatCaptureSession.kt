@@ -133,6 +133,8 @@ class SplatCaptureSession(
         cameraId: String,
         calibratedIntrinsicsJson: String? = null,
         mode: String = "splat_only",
+        markerSizeMm: Double = 0.0,
+        trackingMode: String = "off",
     ): File {
         val snap = snapshotEntries()
         val utc = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", Locale.US)
@@ -162,6 +164,10 @@ class SplatCaptureSession(
         sb.append("  \"width\": ").append(lastWidth).append(",\n")
         sb.append("  \"height\": ").append(lastHeight).append(",\n")
         sb.append("  \"photo_count\": ").append(snap.size).append(",\n")
+        sb.append("  \"tracking_mode\": ").append(esc(trackingMode)).append(",\n")
+        if (markerSizeMm.isFinite() && markerSizeMm > 0.0) {
+            sb.append("  \"marker_size_mm\": ").append(String.format(Locale.US, "%.2f", markerSizeMm)).append(",\n")
+        }
         if (!calibratedIntrinsicsJson.isNullOrBlank() && calibratedIntrinsicsJson.trim().startsWith("{")) {
             sb.append("  \"calibrated_intrinsics\": ").append(calibratedIntrinsicsJson.trim()).append(",\n")
         }

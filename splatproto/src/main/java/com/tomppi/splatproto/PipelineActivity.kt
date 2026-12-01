@@ -148,6 +148,7 @@ class PipelineActivity : ComponentActivity() {
         if (incomingMarkerMm > 0) {
             Settings.setMarkerSizeMm(this, incomingMarkerMm)
             settings = settings.copy(sfmMarkerMm = incomingMarkerMm.toFloat())
+            settings.save(this)
         }
         BuildConfigCompat.versionName = runCatching {
             packageManager.getPackageInfo(packageName, 0).versionName
@@ -489,6 +490,7 @@ class PipelineActivity : ComponentActivity() {
                 onSave = { updated ->
                     settings = updated
                     updated.save(this@PipelineActivity)
+                    lastScan?.let { writeScanMarkerSizeMm(it, updated.sfmMarkerMm.toDouble()) }
                     showSettings.value = false
                 },
                 onDismiss = { showSettings.value = false },
@@ -675,7 +677,30 @@ class PipelineActivity : ComponentActivity() {
         return Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true)
     }
 
+    private fun syncScanMarkerSize(scan: Scan) {
+        val mm = runCatching {
+            if (scan.meta.isFile) org.json.JSONObject(scan.meta.readText()).optDouble("markerSizeMm", 0.0) else 0.0
+        }.getOrDefault(0.0)
+        if (mm.isFinite() && mm > 0.0) {
+            Settings.setMarkerSizeMm(this, kotlin.math.round(mm).toInt())
+            if (kotlin.math.abs(settings.sfmMarkerMm - mm.toFloat()) > 0.05f) {
+                settings = settings.copy(sfmMarkerMm = mm.toFloat())
+                settings.save(this)
+            }
+        }
+    }
+
+    private fun writeScanMarkerSizeMm(scan: Scan, mm: Double) {
+        if (!scan.meta.isFile) return
+        runCatching {
+            val obj = org.json.JSONObject(scan.meta.readText())
+            if (mm.isFinite() && mm > 0.0) obj.put("markerSizeMm", mm) else obj.remove("markerSizeMm")
+            scan.meta.writeText(obj.toString(1))
+        }
+    }
+
     private fun resumeScan(scan: Scan) {
+        syncScanMarkerSize(scan)
         val kind = scan.kind()
         if (kind == ScanKind.LASER_ONLY) {
             openScanReady(scan)
@@ -707,6 +732,7 @@ class PipelineActivity : ComponentActivity() {
     }
 
     private fun openScanReady(scan: Scan) {
+        syncScanMarkerSize(scan)
         lastScan = scan
         scanDir = scan.dir
         val kind = scan.kind()
@@ -755,6 +781,11 @@ class PipelineActivity : ComponentActivity() {
             val r = runCatching { EasyScanImport.import(this, src) }
             runOnUiThread {
                 r.onSuccess {
+                    val intentMarkerMm = intent?.getIntExtra(EXTRA_MARKER_SIZE_MM, 0) ?: 0
+                    val effectiveMarkerMm = if (it.markerSizeMm > 0.0) it.markerSizeMm else intentMarkerMm.toDouble()
+                    if (effectiveMarkerMm > 0.0) {
+                        writeScanMarkerSizeMm(it.scan, effectiveMarkerMm)
+                    }
                     when (it.kind) {
                         ScanKind.SPLAT_ONLY -> {
                             resumeScan(it.scan)

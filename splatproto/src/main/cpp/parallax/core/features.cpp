@@ -24,15 +24,25 @@ bool extractFeatures(State& s, int imageIndex) {
     cv::cvtColor(bgr, gray, cv::COLOR_BGR2GRAY);
 #ifdef PARALLAX_HAVE_ARUCO
     if (s.opt.markerSizeMm > 0) {
-        // Printed scale markers, sub-pixel corners (Garrido-Jurado et al. 2014).
+        // Printed scale/anchor markers, sub-pixel corners (Garrido-Jurado et al. 2014).
+        // Tuned minMarkerPerimeterRate so small 12 mm stickers still detect reliably in HD stills.
         cv::aruco::DetectorParameters params;
         params.cornerRefinementMethod = cv::aruco::CORNER_REFINE_SUBPIX;
+        params.cornerRefinementWinSize = 5;
+        params.cornerRefinementMaxIterations = 50;
+        params.cornerRefinementMinAccuracy = 0.01;
+        params.minMarkerPerimeterRate = 0.012;
         cv::aruco::ArucoDetector detector(cv::aruco::getPredefinedDictionary(cv::aruco::DICT_4X4_50), params);
         std::vector<int> ids;
         std::vector<std::vector<cv::Point2f>> corners;
         detector.detectMarkers(gray, corners, ids);
-        for (size_t k = 0; k < ids.size(); ++k)
-            if (corners[k].size() == 4) im.markers[ids[k]] = {corners[k][0], corners[k][1], corners[k][2], corners[k][3]};
+        std::map<int, int> idCounts;
+        for (int id : ids) idCounts[id]++;
+        for (size_t k = 0; k < ids.size(); ++k) {
+            if (idCounts[ids[k]] == 1 && corners[k].size() == 4) {
+                im.markers[ids[k]] = {corners[k][0], corners[k][1], corners[k][2], corners[k][3]};
+            }
+        }
     }
 #endif
 

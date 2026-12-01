@@ -27,8 +27,49 @@ struct ObsTerm {
     double Jc[2][9];
     double Jp[2][3];
     double r[2];
-    double w = 0;    // robust IRLS weight, 0 when the point is behind the camera
+    double baseWeight = 1.0;  // 1.0 for SIFT points, >1.0 for sub-pixel ArUco marker corners
+    double w = 0;    // robust IRLS weight * baseWeight, 0 when the point is behind the camera
 };
+
+struct MarkerGroup {
+    int id = -1;
+    int slot[4] = {-1, -1, -1, -1};  // indices into `pts` / `Params::X`
+    cv::Vec3d target[4];             // current Kabsch-fitted rigid metric square corners
+    bool active = false;
+};
+
+// Closed-form Kabsch SE(3) fit of a rigid metric marker square `local[0..3]` to current world
+// corners `X[g.slot[0..3]]`. Guaranteed globally optimal in SO(3) x R^3 (monotone cost descent).
+double fitMarkerGroup(const std::vector<cv::Vec3d>& X,
+                      const std::array<cv::Vec3d, 4>& local,
+                      MarkerGroup& g) {
+    cv::Vec3d mean(0, 0, 0);
+    for (int c = 0; c < 4; ++c) mean += X[g.slot[c]];
+    mean *= 0.25;
+    cv::Matx33d H = cv::Matx33d::zeros();
+    for (int c = 0; c < 4; ++c) {
+        const cv::Vec3d q = X[g.slot[c]] - mean;
+        const cv::Vec3d& p = local[c];
+        for (int r = 0; r < 3; ++r)
+            for (int k = 0; k < 3; ++k)
+                H(r, k) += q[r] * p[k];
+    }
+    cv::Mat w, u, vt;
+    cv::SVD::compute(cv::Mat(H), w, u, vt);
+    cv::Mat R = u * vt;
+    if (cv::determinant(R) < 0) {
+        u.col(2) *= -1.0;
+        R = u * vt;
+    }
+    const cv::Matx33d Rm(R);
+    double sse = 0.0;
+    for (int c = 0; c < 4; ++c) {
+        g.target[c] = Rm * local[c] + mean;
+        const cv::Vec3d d = X[g.slot[c]] - g.target[c];
+        sse += d.dot(d);
+    }
+    return std::sqrt(sse * 0.25);
+}
 
 struct Params {
     std::vector<cv::Matx33d> R;
@@ -120,14 +161,58 @@ double bundleAdjust(State& s, const BAOptions& o) {
     for (size_t k = 0; k < pts.size(); ++k) cur.X[k] = s.points[pts[k]].X;
 
     std::vector<ObsTerm> terms;
-    for (size_t k = 0; k < pts.size(); ++k)
+    for (size_t k = 0; k < pts.size(); ++k) {
+        const double bw = s.points[pts[k]].markerId >= 0 ? o.markerCornerWeight : 1.0;
         for (const auto& ob : s.points[pts[k]].obs) {
             ObsTerm t{};
             t.point = int(k);
             t.image = ob.image;
             t.keypoint = ob.keypoint;
+            t.baseWeight = bw;
             terms.push_back(t);
         }
+    }
+
+    // Rigid metric ArUco marker anchors: each 4-corner marker observed in the model gets a
+    // Kabsch-fitted rigid square target of exact edge length `s.opt.markerSizeMm * 1e-3` m.
+    std::vector<MarkerGroup> markerGroups;
+    const double markerEdgeM = s.opt.markerSizeMm * 1e-3;
+    const double halfEdge = 0.5 * markerEdgeM;
+    const std::array<cv::Vec3d, 4> markerLocal = {
+        cv::Vec3d(-halfEdge, halfEdge, 0.0),
+        cv::Vec3d(halfEdge, halfEdge, 0.0),
+        cv::Vec3d(halfEdge, -halfEdge, 0.0),
+        cv::Vec3d(-halfEdge, -halfEdge, 0.0),
+    };
+    const double wMarker = (o.markerAnchorSigmaM > 1e-6) ? (1.0 / (o.markerAnchorSigmaM * o.markerAnchorSigmaM)) : 0.0;
+    int activeRigidMarkers = 0;
+    if (o.rigidMarkerAnchors && markerEdgeM > 1e-4 && wMarker > 0.0) {
+        std::map<int, std::array<int, 4>> byId;
+        for (size_t k = 0; k < pts.size(); ++k) {
+            const Point3D& p = s.points[pts[k]];
+            if (p.markerId >= 0 && p.markerCorner >= 0 && p.markerCorner < 4) {
+                auto it = byId.find(p.markerId);
+                if (it == byId.end()) {
+                    byId[p.markerId] = {-1, -1, -1, -1};
+                    it = byId.find(p.markerId);
+                }
+                it->second[p.markerCorner] = int(k);
+            }
+        }
+        for (const auto& kv : byId) {
+            if (kv.second[0] < 0 || kv.second[1] < 0 || kv.second[2] < 0 || kv.second[3] < 0) continue;
+            MarkerGroup g;
+            g.id = kv.first;
+            for (int c = 0; c < 4; ++c) g.slot[c] = kv.second[c];
+            const double initRms = fitMarkerGroup(cur.X, markerLocal, g);
+            if (std::isfinite(initRms) && initRms < 0.35 * markerEdgeM) {
+                g.active = true;
+                markerGroups.push_back(g);
+                ++activeRigidMarkers;
+            }
+        }
+    }
+    if (o.outRigidMarkers) *o.outRigidMarkers = activeRigidMarkers;
 
     auto evaluate = [&](const Params& P, bool withJacobians) {
         double cost = 0;
@@ -144,13 +229,13 @@ double bundleAdjust(State& s, const BAOptions& o) {
             const cv::Vec3d y = R * P.X[t.point] + P.t[t.image] + m.offset;
             if (!linearise(c, m.A * y, obs, t.r, Jx, intr ? Ji : nullptr)) {
                 t.w = 0;
-                cost += huberCost(50.0, o.huberPx);  // constant penalty, keeps the cost comparable
+                cost += t.baseWeight * huberCost(50.0, o.huberPx);  // constant penalty, keeps the cost comparable
                 continue;
             }
             const double e = std::sqrt(t.r[0] * t.r[0] + t.r[1] * t.r[1]);
-            cost += huberCost(e, o.huberPx);
+            cost += t.baseWeight * huberCost(e, o.huberPx);
             if (!withJacobians) continue;
-            t.w = e <= o.huberPx ? 1.0 : o.huberPx / e;
+            t.w = t.baseWeight * (e <= o.huberPx ? 1.0 : o.huberPx / e);
             // Chain through A: d(u,v)/dy = Jx A.
             double JA[2][3];
             for (int r = 0; r < 2; ++r)
@@ -204,6 +289,13 @@ double bundleAdjust(State& s, const BAOptions& o) {
                 c += std::pow((c1.fx / p0->fx - 1) / kSigmaF, 2) + std::pow((c1.k1 - p0->k1) / kSigmaK, 2) +
                      std::pow((c1.k2 - p0->k2) / kSigmaK, 2);
             }
+        for (const auto& g : markerGroups) {
+            if (!g.active) continue;
+            for (int k = 0; k < 4; ++k) {
+                const cv::Vec3d d = P.X[g.slot[k]] - g.target[k];
+                c += wMarker * d.dot(d);
+            }
+        }
         return c;
     };
 
@@ -233,6 +325,18 @@ double bundleAdjust(State& s, const BAOptions& o) {
                 double* row = C.ptr<double>(t.idx[a]);
                 for (int b = 0; b < t.nidx; ++b)
                     row[t.idx[b]] += t.w * (t.Jc[0][a] * t.Jc[0][b] + t.Jc[1][a] * t.Jc[1][b]);
+            }
+        }
+        // Rigid metric marker square priors: diagonal 3x3 point blocks keep Schur complement exact.
+        for (const auto& g : markerGroups) {
+            if (!g.active) continue;
+            for (int k = 0; k < 4; ++k) {
+                const int j = g.slot[k];
+                const cv::Vec3d d = cur.X[j] - g.target[k];
+                for (int a = 0; a < 3; ++a) {
+                    Pb[j](a, a) += wMarker;
+                    gp[j][a] += wMarker * d[a];
+                }
             }
         }
         for (const auto& kv : intrSlot)
@@ -326,6 +430,10 @@ double bundleAdjust(State& s, const BAOptions& o) {
             if (newCost < cost) {
                 const double rel = (cost - newCost) / std::max(cost, 1e-12);
                 cur = std::move(cand);
+                // Re-fit each rigid marker's SE(3) pose to the updated corners (strictly non-increasing cost).
+                for (auto& g : markerGroups) {
+                    if (g.active) fitMarkerGroup(cur.X, markerLocal, g);
+                }
                 cost = evaluate(cur, true) + priorCost(cur);
                 lambda = std::max(1e-7, lambda * 0.3);
                 accepted = true;

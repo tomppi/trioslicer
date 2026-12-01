@@ -28,7 +28,28 @@ object EasyScanImport {
         val kind: ScanKind = if (splatOnly) ScanKind.SPLAT_ONLY else ScanKind.FUSED,
         val imageWidth: Int = 0,
         val imageHeight: Int = 0,
+        val markerSizeMm: Double = 0.0,
+        val trackingMode: String = "off",
     )
+
+    private fun readSessionMarkerMeta(sessionDir: File, splatDoc: JSONObject? = null): Pair<Double, String> {
+        var markerMm = splatDoc?.optDouble("marker_size_mm", 0.0)?.takeIf { it.isFinite() && it > 0.0 } ?: 0.0
+        var trackMode = splatDoc?.optString("tracking_mode", "")?.takeIf { it.isNotBlank() } ?: ""
+        val metaFile = File(sessionDir, "meta.json")
+        if (metaFile.isFile) {
+            runCatching {
+                val m = JSONObject(metaFile.readText())
+                if (markerMm <= 0.0) {
+                    val v = m.optDouble("marker_size_mm", 0.0)
+                    if (v.isFinite() && v > 0.0) markerMm = v
+                }
+                if (trackMode.isEmpty()) {
+                    trackMode = m.optString("tracking_mode", "")
+                }
+            }
+        }
+        return markerMm to trackMode.ifBlank { "off" }
+    }
 
     fun import(ctx: Context, sessionDir: File): Result {
         val splatManifest = File(sessionDir, "splat_session.json")
@@ -224,12 +245,15 @@ object EasyScanImport {
             error("no readable photos or frame JPEGs")
         }
         val resolvedKind = if (laserFramesWithPoints > 0) ScanKind.FUSED else ScanKind.SPLAT_ONLY
+        val (markerMm, trackMode) = readSessionMarkerMeta(sessionDir)
         val cam = ScanCamera(0, "EasyScanner", cameraId, null, 0, intr, null)
         scan.write(listOf(cam), images)
         val meta = JSONObject(scan.meta.readText())
         meta.put("source", if (resolvedKind == ScanKind.FUSED) "easyscan" else "easyscan_splat")
         meta.put("mode", resolvedKind.wire)
         meta.put("sourceSession", sessionDir.name)
+        meta.put("trackingMode", trackMode)
+        if (markerMm > 0.0) meta.put("markerSizeMm", markerMm)
         session?.optJSONObject("board")?.let { meta.put("board", it) }
         scan.meta.writeText(meta.toString(1))
         if (resolvedKind == ScanKind.FUSED && hybrid.frames.isNotEmpty()) {
@@ -244,6 +268,8 @@ object EasyScanImport {
             kind = resolvedKind,
             imageWidth = intr.width,
             imageHeight = intr.height,
+            markerSizeMm = markerMm,
+            trackingMode = trackMode,
         )
     }
 
@@ -356,12 +382,15 @@ object EasyScanImport {
                 .put("vio_pose16", f.vioPose?.joinToString(" ") ?: JSONObject.NULL)
         }
 
+        val (markerMm, trackMode) = readSessionMarkerMeta(sessionDir, doc)
         val cam = ScanCamera(0, "EasyScanner HD Fusion", cameraId, null, 0, intr, null)
         scan.write(listOf(cam), images)
         val meta = JSONObject(scan.meta.readText())
         meta.put("source", "easyscan_fused_hd")
         meta.put("mode", ScanKind.FUSED.wire)
         meta.put("sourceSession", sessionDir.name)
+        meta.put("trackingMode", trackMode)
+        if (markerMm > 0.0) meta.put("markerSizeMm", markerMm)
         session?.optJSONObject("board")?.let { meta.put("board", it) }
         scan.meta.writeText(meta.toString(1))
         writeHybridSidecar(scan, sessionDir, hybrid, hybridRows, laserRows)
@@ -374,6 +403,8 @@ object EasyScanImport {
             kind = ScanKind.FUSED,
             imageWidth = intr.width,
             imageHeight = intr.height,
+            markerSizeMm = markerMm,
+            trackingMode = trackMode,
         )
     }
 
@@ -433,12 +464,15 @@ object EasyScanImport {
         }
         if (images.isEmpty()) error("No readable high-res photos in Splat session")
 
+        val (markerMm, trackMode) = readSessionMarkerMeta(sessionDir, doc)
         val cam = ScanCamera(0, "EasyScanner Splat", cameraId, null, 0, intr, null)
         scan.write(listOf(cam), images)
         val meta = JSONObject(scan.meta.readText())
         meta.put("source", "easyscan_splat")
         meta.put("mode", "splat_only")
         meta.put("sourceSession", sessionDir.name)
+        meta.put("trackingMode", trackMode)
+        if (markerMm > 0.0) meta.put("markerSizeMm", markerMm)
         scan.meta.writeText(meta.toString(1))
         return Result(
             scan = scan,
@@ -448,6 +482,8 @@ object EasyScanImport {
             splatOnly = true,
             imageWidth = intr.width,
             imageHeight = intr.height,
+            markerSizeMm = markerMm,
+            trackingMode = trackMode,
         )
     }
 

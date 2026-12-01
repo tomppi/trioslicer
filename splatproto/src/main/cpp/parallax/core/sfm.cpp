@@ -142,9 +142,72 @@ public:
             if (el.size() < 2) { el.clear(); continue; }
             for (const auto& e : el) s_.images[e.image].track[e.keypoint] = int(id);
         }
+        injectMarkerTracks();
+    }
+
+    // Inject detected sub-pixel ArUco marker corners as deterministic, outlier-free tracks
+    // across every view observing each marker ID (including 360-degree loop closures that SIFT
+    // may not match). These participate directly in PnP registration and weighted/rigid BA.
+    void injectMarkerTracks() {
+        if (s_.opt.markerSizeMm <= 0) return;
+        std::map<int, std::vector<int>> seenBy;
+        for (size_t i = 0; i < s_.images.size(); ++i) {
+            for (const auto& kv : s_.images[i].markers) {
+                seenBy[kv.first].push_back(int(i));
+            }
+        }
+        int markerCount = 0;
+        int obsCount = 0;
+        for (const auto& kv : seenBy) {
+            if (kv.second.size() < 2) continue;
+            const int mid = kv.first;
+            std::array<int, 4> trackIds;
+            for (int c = 0; c < 4; ++c) {
+                trackIds[c] = int(s_.tracks.size());
+                Track tr;
+                tr.markerId = mid;
+                tr.markerCorner = c;
+                s_.tracks.push_back(std::move(tr));
+            }
+            for (int imgIdx : kv.second) {
+                Image& im = s_.images[imgIdx];
+                const auto& corners = im.markers.at(mid);
+                std::vector<cv::Point2f> px(corners.begin(), corners.end());
+                std::vector<cv::Point2d> norm;
+                undistortKeypoints(s_.cameras[im.camera], px, norm);
+                for (int c = 0; c < 4; ++c) {
+                    const int kpIdx = int(im.pixels.size());
+                    im.pixels.push_back(corners[c]);
+                    im.normalized.push_back(norm[c]);
+                    im.colors.push_back(cv::Vec3b(240, 240, 240));
+                    im.track.push_back(trackIds[c]);
+                    s_.tracks[trackIds[c]].elements.push_back({imgIdx, kpIdx});
+                    ++obsCount;
+                }
+            }
+            ++markerCount;
+        }
+        if (markerCount > 0) {
+            std::ostringstream ss;
+            ss << "marker BA tracks injected: " << markerCount << " markers (" << obsCount << " corner obs)\n";
+            log_ += ss.str();
+        }
     }
 
     bool usedVio() const { return usedVio_; }
+
+    int refineWithRigidMarkers(std::string& outLog, int iterations = 10) {
+        if (s_.opt.markerSizeMm <= 0 || !hasCompleteMarkerPoints()) return 0;
+        int rigidMarkers = 0;
+        const double r = globalBA(false, iterations, /*rigidMarkers=*/true, &rigidMarkers);
+        if (rigidMarkers > 0) {
+            if (std::isfinite(r) && r > 0.0) rms_ = r;
+            std::ostringstream ss;
+            ss << "metric rigid-marker BA: anchors=" << rigidMarkers << " rms=" << r << "px\n";
+            outLog += ss.str();
+        }
+        return rigidMarkers;
+    }
 
     bool reconstruct() {
         if (vioReady() && reconstructFromVio()) {
@@ -268,11 +331,12 @@ public:
         const auto rawCams = s_.cameras;
         const auto rawPoints = s_.points;
 
-        globalBA(false, 12);
+        int rigidMarkers = 0;
+        globalBA(false, 12, /*rigidMarkers=*/true, &rigidMarkers);
         filterPoints(true);
         for (size_t k = 0; k < s_.tracks.size(); ++k) triangulateTrack(s_, int(k));
         estimateMotion();
-        const double baRms = globalBA(registered() >= 8, 15);
+        const double baRms = globalBA(registered() >= 8, 15, /*rigidMarkers=*/true, &rigidMarkers);
         filterPoints(true);
         int validAfter = 0;
         for (const auto& p : s_.points) validAfter += p.valid;
@@ -280,7 +344,9 @@ public:
         if (validAfter >= 100 && std::isfinite(baRms) && baRms > 0.0 && baRms < 6.0) {
             const double baBaseline = medianBaseline();
             double restoreScale = 1.0;
-            if (vioBaseline > 1e-4 && baBaseline > 1e-4) {
+            // When rigid metric markers anchored BA, their known physical edge length already
+            // locked true metric scale — do not overwrite it with drifted VIO baseline scale.
+            if (rigidMarkers == 0 && vioBaseline > 1e-4 && baBaseline > 1e-4) {
                 const double ratio = vioBaseline / baBaseline;
                 if (ratio > 0.2 && ratio < 5.0) {
                     restoreScale = ratio;
@@ -291,7 +357,8 @@ public:
             rms_ = baRms;
             std::ostringstream ss;
             ss << "SuperVINS poses seeded + BA refined: valid=" << validAfter
-               << " (from " << valid << ") rms=" << baRms << "px scale_restore=" << restoreScale << "\n";
+               << " (from " << valid << ") rms=" << baRms << "px scale_restore=" << restoreScale
+               << " rigid_markers=" << rigidMarkers << "\n";
             log_ += ss.str();
         } else {
             for (size_t i = 0; i < s_.images.size(); ++i) { s_.images[i].R = rawR[i]; s_.images[i].t = rawT[i]; }
@@ -502,15 +569,30 @@ private:
         }
     }
 
-    double globalBA(bool intrinsics, int iterations) {
+    bool hasCompleteMarkerPoints() const {
+        if (s_.opt.markerSizeMm <= 0) return false;
+        std::map<int, int> mask;
+        for (const auto& p : s_.points) {
+            if (p.valid && p.obs.size() >= 2 && p.markerId >= 0 && p.markerCorner >= 0 && p.markerCorner < 4) {
+                mask[p.markerId] |= (1 << p.markerCorner);
+                if (mask[p.markerId] == 0xF) return true;
+            }
+        }
+        return false;
+    }
+
+    double globalBA(bool intrinsics, int iterations, bool rigidMarkers = false, int* outRigidMarkers = nullptr) {
         completeTracks();
         BAOptions o;
         for (size_t i = 0; i < s_.images.size(); ++i)
             if (s_.images[i].registered) o.variableImages.push_back(int(i));
         o.fixedGaugeImage = order_.empty() ? -1 : order_[0];
+        const bool useRigidMarkers = rigidMarkers && hasCompleteMarkerPoints();
+        o.rigidMarkerAnchors = useRigidMarkers;
+        o.outRigidMarkers = outRigidMarkers;
         // The seventh gauge freedom (scale): hold the largest translation component of the
-        // second initial image (COLMAP fixes the same freedom).
-        if (order_.size() > 1 && s_.images[order_[1]].registered) {
+        // second initial image when metric markers are not locking global scale inside BA.
+        if (!useRigidMarkers && order_.size() > 1 && s_.images[order_[1]].registered) {
             const cv::Vec3d& t = s_.images[order_[1]].t;
             int axis = 0;
             for (int k = 1; k < 3; ++k) if (std::abs(t[k]) > std::abs(t[axis])) axis = k;
@@ -535,9 +617,12 @@ private:
     void filterPoints(bool checkAngle) {
         for (auto& p : s_.points) {
             if (!p.valid) continue;
+            const double maxErr = p.markerId >= 0
+                ? (checkAngle ? std::max(s_.opt.maxReprojError * 1.5, 6.0) : std::max(s_.opt.maxReprojError * 3.0, 15.0))
+                : s_.opt.maxReprojError;
             std::vector<Observation> kept;
             for (const auto& ob : p.obs)
-                if (s_.images[ob.image].registered && reprojectionError(s_, p, ob) < s_.opt.maxReprojError)
+                if (s_.images[ob.image].registered && reprojectionError(s_, p, ob) < maxErr)
                     kept.push_back(ob);
             p.obs.swap(kept);
             bool ok = p.obs.size() >= 2;
@@ -762,6 +847,13 @@ Result Reconstructor::run(const std::string& outputDir, const std::string& image
         if (scale <= 0) {
             // VIO poses are already metric; only an image-only reconstruction has
             // unknown scale and needs the median camera-to-centre normalisation.
+            scale = 1.0;
+        }
+        // For pure image-SfM with printed markers, lift the model to metric metres first and run
+        // a metric rigid-marker-anchored BA pass so every 4-corner marker locks pose & scale.
+        if (!vioMetric && markerScale > 0) {
+            transformModel(s, cv::Matx33d::eye(), cv::Vec3d(0, 0, 0), markerScale);
+            pipe.refineWithRigidMarkers(log, 10);
             scale = 1.0;
         }
         cv::Vec3d up(0, 0, 0);

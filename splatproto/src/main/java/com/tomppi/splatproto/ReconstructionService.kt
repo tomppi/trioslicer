@@ -85,7 +85,14 @@ class ReconstructionService : Service() {
             maxDenseImages = ps.sfmDenseMaxImages,
             dense = ps.sfmDense,
         )
-        val markerMm = if (ps.sfmMarkerMm > 0f) ps.sfmMarkerMm.toInt() else Settings.markerSizeMm(this)
+        val scanMetaMarkerMm = runCatching {
+            if (scan.meta.isFile) org.json.JSONObject(scan.meta.readText()).optDouble("markerSizeMm", 0.0) else 0.0
+        }.getOrDefault(0.0)
+        val markerMm = when {
+            scanMetaMarkerMm.isFinite() && scanMetaMarkerMm > 0.0 -> kotlin.math.round(scanMetaMarkerMm).toInt()
+            ps.sfmMarkerMm > 0f -> kotlin.math.round(ps.sfmMarkerMm).toInt()
+            else -> Settings.markerSizeMm(this)
+        }
         thread(name = "parallax-reconstruction") {
             val result = Reconstruction.run(scan, processing, markerMm) { stage, f ->
                 _state.value = Job.Running(scan, stage, f, cancel)

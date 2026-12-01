@@ -1057,13 +1057,13 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         val st = AppSettings.load(this)
         settings = st
         val inSplat = !expert && wizard.step == Step.SPLAT
-        camera.forceAutofocus = inSplat
         if (::tagTracker.isInitialized) {
             tagTracker.setTagSizeMm(st.tagSizeMm)
             tagTracker.maskLaser = st.tagMaskLaser
             tagTracker.mode = st.tagMode
             processor.preferTagPose = st.tagMode == TagTracker.Mode.TAGS_ONLY
         }
+        camera.forceAutofocus = shouldForceSplatAutofocus(inSplat)
         syncRangeSettings()
         camera.applySettings(st)
         processor.configure(nativeConfigForCurrentStep(st, inSplat))
@@ -1849,10 +1849,21 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         renderWizard()
     }
 
+    /** Keep lens focus locked in Splat-Only when ArUco tags are active so focus breathing never shifts calibrated K. */
+    private fun shouldForceSplatAutofocus(inSplat: Boolean): Boolean {
+        if (!inSplat) return false
+        val tagsOn = if (::tagTracker.isInitialized) tagTracker.enabled else (settings?.tagMode != TagTracker.Mode.OFF)
+        return !tagsOn
+    }
+
     private fun syncSplatCameraMode() {
         val st = settings ?: return
         val inSplat = !expert && wizard.step == Step.SPLAT
-        camera.forceAutofocus = inSplat
+        val wantAf = shouldForceSplatAutofocus(inSplat)
+        if (camera.forceAutofocus != wantAf) {
+            camera.forceAutofocus = wantAf
+            camera.applySettings(st)
+        }
         syncRangeSettings()
         if (inSplat != splatLaserSuppressed) {
             splatLaserSuppressed = inSplat
@@ -2312,7 +2323,17 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                 val f = File(filesDir, "live_intrinsics.json")
                 if (f.isFile) f.readText() else null
             }.getOrNull()
-            runCatching { fs.writeManifest(camId, liveIntr, mode = "fused") }
+            val activeMarkerMm = if (::tagTracker.isInitialized && tagTracker.enabled) tagTracker.tagSizeMm else 0.0
+            val activeTrackMode = if (::tagTracker.isInitialized) tagTracker.mode.prefValue else "off"
+            runCatching {
+                fs.writeManifest(
+                    camId,
+                    liveIntr,
+                    mode = "fused",
+                    markerSizeMm = activeMarkerMm,
+                    trackingMode = activeTrackMode,
+                )
+            }
         }
         processor.command(Cmd.PHOTOS_STOP) { exportSession(dir) }
         endPhotos()
@@ -2453,7 +2474,8 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         splatSession = session
         lastCaptureKind = Step.SPLAT
         splatFinishedDir = null
-        camera.forceAutofocus = true
+        camera.forceAutofocus = shouldForceSplatAutofocus(inSplat = true)
+        settings?.let { camera.applySettings(it) }
         camera.setStills(stillSizes)
         setFusionPreviewVisible(true, reset = true)
 
@@ -2490,7 +2512,16 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
             val f = File(filesDir, "live_intrinsics.json")
             if (f.isFile) f.readText() else null
         }.getOrNull()
-        runCatching { s.writeManifest(camId, liveIntr) }
+        val activeMarkerMm = if (::tagTracker.isInitialized && tagTracker.enabled) tagTracker.tagSizeMm else 0.0
+        val activeTrackMode = if (::tagTracker.isInitialized) tagTracker.mode.prefValue else "off"
+        runCatching {
+            s.writeManifest(
+                camId,
+                liveIntr,
+                markerSizeMm = activeMarkerMm,
+                trackingMode = activeTrackMode,
+            )
+        }
 
         lastCaptureKind = Step.SPLAT
         splatFinishedDir = s.sessionDir
@@ -2662,12 +2693,28 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         val intent = Intent().setClassName(packageName, "com.tomppi.splatproto.PipelineActivity")
             .putExtra("com.tomppi.splatproto.EASYSCAN_SESSION", dir.absolutePath)
             .putExtra("com.tomppi.splatproto.SPLAT_ONLY", splatOnly)
-        if (::tagTracker.isInitialized && tagTracker.enabled) {
-            intent.putExtra("com.tomppi.splatproto.MARKER_SIZE_MM", tagTracker.tagSizeMm.roundToInt())
+        val savedMarkerMm = readSessionMarkerMm(dir)
+        val markerMm = when {
+            savedMarkerMm > 0.0 -> savedMarkerMm.roundToInt()
+            ::tagTracker.isInitialized && tagTracker.enabled -> tagTracker.tagSizeMm.roundToInt()
+            else -> 0
+        }
+        if (markerMm > 0) {
+            intent.putExtra("com.tomppi.splatproto.MARKER_SIZE_MM", markerMm)
         }
         runCatching { startActivity(intent) }.onFailure { e ->
             Toast.makeText(this, "Post-process unavailable: ${e.message}", Toast.LENGTH_LONG).show()
         }
+    }
+
+    private fun readSessionMarkerMm(dir: File): Double {
+        for (name in listOf("splat_session.json", "meta.json")) {
+            val f = File(dir, name)
+            if (!f.isFile) continue
+            val v = runCatching { JSONObject(f.readText()).optDouble("marker_size_mm", 0.0) }.getOrDefault(0.0)
+            if (v.isFinite() && v > 0.0) return v
+        }
+        return 0.0
     }
 
     private fun tagStatusSummary(): String {
@@ -2884,11 +2931,15 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
     private fun startHybridRecorder(dir: File, imageEveryN: Int = 3, metaKind: String? = null) {
         stopHybridRecorder()
         val kind = metaKind ?: if (imageEveryN == 0) "laser_only_scan" else "hybrid_scan"
-        val meta = JSONObject()
+        val activeMarkerMm = if (::tagTracker.isInitialized && tagTracker.enabled) tagTracker.tagSizeMm else 0.0
+        val activeTrackMode = if (::tagTracker.isInitialized) tagTracker.mode.prefValue else "off"
+        val metaObj = JSONObject()
             .put("kind", kind)
             .put("recorded_by", "easyscanner")
             .put("session", dir.name)
-            .toString(2)
+            .put("tracking_mode", activeTrackMode)
+        if (activeMarkerMm > 0.0) metaObj.put("marker_size_mm", activeMarkerMm)
+        val meta = metaObj.toString(2)
         val rec = TrackerRecorder(this, meta, gateOnScan = false, recordFrames = true,
             imageEveryN = imageEveryN, targetDir = dir)
         runCatching {

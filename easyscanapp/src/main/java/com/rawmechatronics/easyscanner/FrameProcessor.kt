@@ -171,6 +171,26 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
                 }
             }
             val vioCallMs = (System.nanoTime() - tVio0) / 1e6
+            // Run TagTracker BEFORE the Rust engine so live AR poses, pose16, cloud.ply,
+            // liveMeshListener, TrackerRecorder, and SplatCaptureSession all receive the
+            // exact same synchronous tag-anchored pose.
+            var tagSnap: TagTracker.Snapshot? = null
+            val tt = tagTracker
+            if (tt != null && tt.enabled) {
+                refreshTagIntrinsics(img.width, img.height)
+                if (tagK[0] > 0.0 && tagK[1] > 0.0) {
+                    tagSnap = tt.processFrame(
+                        p[0].buffer, p[0].rowStride, img.width, img.height,
+                        tagK[0], tagK[1], tagK[2], tagK[3], arDist,
+                        vioPose16 = frameVioPose,
+                    )
+                }
+            }
+            val activePose16: DoubleArray? = when (tt?.mode) {
+                TagTracker.Mode.VIO_PLUS_TAGS -> tagSnap?.pose16 ?: frameVioPose
+                TagTracker.Mode.TAGS_ONLY -> tagSnap?.pose16
+                else -> if (preferTagPose) tagSnap?.pose16 else frameVioPose
+            }
             if (vr !== lastVio) {
                 lastVio = vr
                 if (arLane) {
@@ -183,7 +203,7 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
                 anchorGood = 0
             }
             if (arLane) {
-                arPose = frameVioPose?.let(::buildArPose)
+                arPose = activePose16?.let(::buildArPose)
                 if (arPose != null && vr != null) {
                     vr.poseApplied = true
                     vr.lastPoseAppliedNs = System.nanoTime()
@@ -192,7 +212,7 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
                     val now = System.nanoTime()
                     if (now - lastArSkipLogNs > 2_000_000_000L) {
                         lastArSkipLogNs = now
-                        Log.w(TAG, "AR lane: no valid VIO pose, frame skipped")
+                        Log.w(TAG, "AR lane: no valid VIO/tag pose, frame skipped")
                     }
                     return
                 }
@@ -218,6 +238,17 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
             out.length = n
             out.timestampNs = img.timestamp
             if (n == 0) return
+            // Cache engine intrinsics as a fallback for TagTracker when live_intrinsics.json is absent.
+            val engFx = out[FrameResult.H.FX].toDouble()
+            val engFy = out[FrameResult.H.FY].toDouble()
+            if (engFx > 0.0 && engFy > 0.0) {
+                lastEngineK[0] = engFx
+                lastEngineK[1] = engFy
+                lastEngineK[2] = out[FrameResult.H.CX].toDouble()
+                lastEngineK[3] = out[FrameResult.H.CY].toDouble()
+                lastEngineKW = img.width
+                lastEngineKH = img.height
+            }
             if (laserRidgeFilterEnabled) {
                 LaserStripeFilter.filterInPlace(
                     out,
@@ -234,29 +265,10 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
                     laserColor,
                 )
             }
-            var tagSnap: TagTracker.Snapshot? = null
-            val tt = tagTracker
-            if (tt != null && tt.enabled) {
-                refreshArDist()
-                val fx = out[FrameResult.H.FX].toDouble()
-                val fy = out[FrameResult.H.FY].toDouble()
-                val cx = out[FrameResult.H.CX].toDouble()
-                val cy = out[FrameResult.H.CY].toDouble()
-                tagSnap = tt.processFrame(
-                    p[0].buffer, p[0].rowStride, img.width, img.height,
-                    fx, fy, cx, cy, arDist,
-                    vioPose16 = frameVioPose,
-                )
-                if (tt.maskLaser && tagSnap != null && tagSnap.tags.isNotEmpty()) {
-                    TagTracker.maskLaserInPlace(out, tagSnap.tags)
-                }
+            if (tt != null && tt.enabled && tt.maskLaser && tagSnap != null && tagSnap.tags.isNotEmpty()) {
+                TagTracker.maskLaserInPlace(out, tagSnap.tags)
             }
-            val activePose16: DoubleArray? = when (tt?.mode) {
-                TagTracker.Mode.VIO_PLUS_TAGS -> tagSnap?.pose16 ?: frameVioPose
-                TagTracker.Mode.TAGS_ONLY -> tagSnap?.pose16
-                else -> if (preferTagPose) tagSnap?.pose16 else frameVioPose
-            }
-            updateAnchor(out, frameVioPose, img.width, img.height)
+            updateAnchor(out, activePose16, img.width, img.height)
             vio?.let { v ->
                 val state = out[FrameResult.H.LASER_STATE].toInt()
                 if (state == 2) {
@@ -300,7 +312,7 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
             val meshHook = liveMeshListener
             if (meshHook != null) {
                 try {
-                    meshHook(img, out, frameVioPose)
+                    meshHook(img, out, activePose16)
                 } catch (t: Throwable) {
                     Log.w(TAG, "live mesh listener failed", t)
                 }
@@ -423,6 +435,11 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
 
     private var arDistMtime = -1L
     private val arDist = DoubleArray(5)
+    private val calBaseK = DoubleArray(6) // fx, fy, cx, cy, w, h from live_intrinsics.json
+    private val tagK = DoubleArray(4)     // fx, fy, cx, cy scaled to current frame
+    private val lastEngineK = DoubleArray(4)
+    private var lastEngineKW = 0
+    private var lastEngineKH = 0
 
     private fun refreshArDist() {
         val f = java.io.File(filesDir, "live_intrinsics.json")
@@ -431,12 +448,47 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
         if (mt == arDistMtime) return
         arDistMtime = mt
         arDist.fill(0.0)
+        calBaseK.fill(0.0)
         runCatching {
-            val arr = org.json.JSONObject(f.readText()).optJSONArray("dist") ?: return@runCatching
-            for (i in 0 until minOf(5, arr.length())) {
-                val v = arr.optDouble(i, 0.0)
-                if (v.isFinite()) arDist[i] = v
+            val o = org.json.JSONObject(f.readText())
+            val arr = o.optJSONArray("dist")
+            if (arr != null) {
+                for (i in 0 until minOf(5, arr.length())) {
+                    val v = arr.optDouble(i, 0.0)
+                    if (v.isFinite()) arDist[i] = v
+                }
             }
+            val fx = o.optDouble("fx", 0.0)
+            val fy = o.optDouble("fy", 0.0)
+            val cx = o.optDouble("cx", 0.0)
+            val cy = o.optDouble("cy", 0.0)
+            val w = o.optDouble("width", 0.0)
+            val h = o.optDouble("height", 0.0)
+            if (fx > 0.0 && fy > 0.0 && w > 1.0 && h > 1.0) {
+                calBaseK[0] = fx; calBaseK[1] = fy; calBaseK[2] = cx; calBaseK[3] = cy
+                calBaseK[4] = w; calBaseK[5] = h
+            }
+        }
+    }
+
+    private fun refreshTagIntrinsics(w: Int, h: Int) {
+        refreshArDist()
+        if (calBaseK[0] > 0.0 && calBaseK[4] > 1.0 && calBaseK[5] > 1.0) {
+            val sx = w.toDouble() / calBaseK[4]
+            val sy = h.toDouble() / calBaseK[5]
+            tagK[0] = calBaseK[0] * sx
+            tagK[1] = calBaseK[1] * sy
+            tagK[2] = (calBaseK[2] + 0.5) * sx - 0.5
+            tagK[3] = (calBaseK[3] + 0.5) * sy - 0.5
+        } else if (lastEngineK[0] > 0.0 && lastEngineKW > 0 && lastEngineKH > 0) {
+            val sx = w.toDouble() / lastEngineKW
+            val sy = h.toDouble() / lastEngineKH
+            tagK[0] = lastEngineK[0] * sx
+            tagK[1] = lastEngineK[1] * sy
+            tagK[2] = (lastEngineK[2] + 0.5) * sx - 0.5
+            tagK[3] = (lastEngineK[3] + 0.5) * sy - 0.5
+        } else {
+            tagK.fill(0.0)
         }
     }
 
